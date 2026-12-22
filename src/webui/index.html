@@ -1,0 +1,703 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ColdSteel - Arctis command center</title>
+<link rel="icon" href="/favicon.ico">
+<style>
+  :root {
+    --bg: #090c12;
+    --panel: #111722;
+    --panel-2: #0d131d;
+    --line: #222d3d;
+    --text: #e9eef5;
+    --muted: #8a99ad;
+    --accent: #f0b54a;
+    --accent-2: #5ad4ff;
+    --good: #47d18a;
+    --bad: #ff6b6b;
+    --warn: #f0b54a;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif; }
+  body { min-height: 100vh; background: radial-gradient(1200px 600px at 80% -10%, #162233 0%, var(--bg) 55%); }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 16px; max-width: 1240px; margin: 0 auto; padding: 22px 20px 6px; }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo { width: 42px; height: 42px; border-radius: 10px; display: block; }
+  .about { max-width: 1240px; margin: 0 auto; padding: 0 20px 28px; color: var(--muted); font-size: 12px; }
+  .about a { color: var(--accent); }
+  h1 { margin: 0; font-size: 18px; letter-spacing: 2.5px; }
+  .brand p { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
+  .top-status { display: flex; align-items: center; gap: 12px; }
+  .pill { display: inline-flex; align-items: center; gap: 7px; border-radius: 999px; padding: 5px 11px; background: #1a2230; color: var(--muted); font-size: 12px; border: 1px solid var(--line); white-space: nowrap; }
+  .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .pill.ok { color: var(--good); border-color: #1e5c42; background: #0f2a20; }
+  .pill.bad { color: var(--bad); border-color: #5c2525; background: #2a1212; }
+  .pill.warn { color: var(--warn); border-color: #5c4a1e; background: #2a2412; }
+  .muted { color: var(--muted); }
+  main { max-width: 1240px; margin: 0 auto; padding: 14px 20px 36px; display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .card { background: linear-gradient(180deg, var(--panel), var(--panel-2)); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px; box-shadow: 0 10px 30px rgba(0,0,0,.18); }
+  .span-2 { grid-column: span 2; }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  h2 { margin: 0; font-size: 13px; letter-spacing: 1.6px; text-transform: uppercase; color: #c8d3e0; }
+  .sub { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+
+  .battery-row { display: flex; justify-content: space-between; align-items: baseline; margin-top: 4px; }
+  .battery-value { font-size: 34px; font-weight: 700; letter-spacing: -.5px; }
+  .battery-state { color: var(--muted); font-size: 12px; }
+  .bar { height: 8px; background: #1c2635; border-radius: 999px; overflow: hidden; margin: 8px 0 16px; }
+  .bar > span { display: block; height: 100%; width: 0%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), #ffd88a); transition: width .25s ease; }
+  .bar.spare > span { background: linear-gradient(90deg, var(--accent-2), #a6efff); }
+
+  .segmented { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  button { font: inherit; color: var(--text); background: #1a2433; border: 1px solid #2b3a4d; border-radius: 9px; padding: 9px 12px; cursor: pointer; transition: background .15s ease, border-color .15s ease; }
+  button:hover:not(:disabled) { background: #233148; border-color: #3f5673; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.active { background: #3a2e14; border-color: var(--accent); color: #ffdb96; }
+  button.primary { background: #35280f; border-color: var(--accent); color: #ffdb96; }
+  button.ghost { background: transparent; }
+
+  .form-row { display: grid; grid-template-columns: 155px 1fr 42px; gap: 12px; align-items: center; padding: 8px 0; border-bottom: 1px solid #1a2331; }
+  .form-row:last-child { border-bottom: 0; }
+  .form-row label { color: #c8d3e0; }
+  .val { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  select, input[type=text] { width: 100%; font: inherit; color: var(--text); background: #0d1420; border: 1px solid #2b3a4d; border-radius: 8px; padding: 8px 10px; }
+  select:focus, input[type=text]:focus { outline: 2px solid #4b6b8f; outline-offset: 1px; }
+  input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; }
+
+  .inline-checks { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 12px; color: #c8d3e0; }
+  .inline-checks label { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
+
+  .eq-bands { display: grid; grid-template-columns: repeat(10, 1fr); gap: 8px; margin-top: 8px; }
+  .band { display: flex; flex-direction: column; align-items: center; gap: 6px; background: #0d1420; border: 1px solid #1d2938; border-radius: 10px; padding: 8px 2px; }
+  .band input[type=range] { writing-mode: vertical-lr; direction: rtl; width: 22px; height: 130px; accent-color: var(--accent-2); }
+  .band .db { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .band .name { font-size: 10px; letter-spacing: 1px; color: #74859b; }
+  .eq-toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .eq-toolbar select { width: auto; min-width: 210px; }
+
+  .mixer-layout { display: grid; grid-template-columns: 1.25fr .75fr; gap: 22px; }
+  .channel { display: grid; grid-template-columns: 66px 1fr 44px 12px; align-items: center; gap: 10px; padding: 7px 0; }
+  .channel label { text-transform: capitalize; color: #c8d3e0; }
+  .channel .pct { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #334255; }
+  .dot.on { background: var(--good); box-shadow: 0 0 8px rgba(71,209,138,.6); }
+  .balance { padding-top: 8px; border-top: 1px solid #1a2331; margin-top: 8px; }
+  .balance-labels { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; }
+  .target-box { background: #0d1420; border: 1px solid #1d2938; border-radius: 11px; padding: 13px; }
+  .target-box h3 { margin: 0 0 8px; font-size: 12px; letter-spacing: 1px; text-transform: uppercase; color: #9fb0c4; }
+  .target-box .row { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+  .target-box .row select { flex: 1 1 180px; min-width: 0; }
+  .defaults { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 10px; }
+  .defaults button { padding: 7px 4px; font-size: 12px; }
+  .profile-list { display: flex; flex-direction: column; gap: 8px; max-height: 300px; overflow: auto; }
+  .profile-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; background: #0d1420; border: 1px solid #1d2938; border-radius: 10px; padding: 10px 12px; }
+  .profile-row .name { font-weight: 600; }
+  .profile-row .meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .profile-actions { display: flex; gap: 6px; flex-shrink: 0; }
+  .profile-actions button { padding: 5px 8px; font-size: 12px; }
+  .profile-form input[type=text] { margin-top: 8px; }
+  .profile-form input[type=file] { margin-top: 8px; width: 100%; color: var(--muted); }
+  .tiny { font-size: 12px; color: var(--muted); line-height: 1.5; }
+  .notice { color: var(--warn); font-size: 12px; min-height: 18px; margin-top: 6px; }
+
+  .oled-controls { display: grid; grid-template-columns: 1fr 110px; gap: 10px; }
+  .oled-actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  .oled-hint { margin-top: 10px; }
+
+  .toast { position: fixed; right: 20px; bottom: 20px; max-width: 420px; padding: 11px 14px; border-radius: 10px; background: #182435; border: 1px solid #31465f; color: var(--text); box-shadow: 0 12px 40px rgba(0,0,0,.4); opacity: 0; transform: translateY(8px); pointer-events: none; transition: opacity .18s ease, transform .18s ease; }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  .toast.bad { background: #321a1a; border-color: #6b3030; color: #ffd5d5; }
+
+  @media (max-width: 900px) {
+    main { grid-template-columns: 1fr; }
+    .span-2 { grid-column: auto; }
+    .mixer-layout { grid-template-columns: 1fr; }
+    .form-row { grid-template-columns: 130px 1fr 38px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <img class="logo" src="/icon.png" width="42" height="42" alt="ColdSteel">
+    <div>
+      <h1>COLDSTEEL</h1>
+      <p>Arctis command center</p>
+    </div>
+  </div>
+  <div class="top-status">
+    <span id="connPill" class="pill">Checking base station</span>
+    <span id="version" class="muted"></span>
+  </div>
+</header>
+
+<main>
+  <section class="card">
+    <div class="card-head"><h2>Batteries</h2><span class="tiny" id="deviceName">Arctis Nova Pro Wireless</span></div>
+    <div class="battery-row"><span class="battery-state">Headset battery</span><span class="battery-value" id="headsetPct">--</span></div>
+    <div class="battery-row"><span class="battery-state">Headset state</span><span class="battery-state" id="headsetState">--</span></div>
+    <div class="bar" id="headsetBarWrap"><span id="headsetBar"></span></div>
+    <div class="battery-row"><span class="battery-state">Spare battery</span><span class="battery-value" style="font-size:24px" id="sparePct">--</span></div>
+    <div class="battery-row"><span class="battery-state">Charge slot</span><span class="battery-state" id="spareState">--</span></div>
+    <div class="bar spare"><span id="spareBar"></span></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>Noise control</h2></div>
+    <div class="segmented">
+      <button data-anc="off" data-device-control>Off</button>
+      <button data-anc="transparency" data-device-control>Transparency</button>
+      <button data-anc="anc" data-device-control>ANC</button>
+    </div>
+    <p class="sub">Changes apply to the headset immediately. The headset button and base station stay in sync.</p>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>Headset &amp; base station</h2></div>
+    <div class="form-row">
+      <label for="brightness">LED brightness</label>
+      <input id="brightness" type="range" min="1" max="10" step="1" value="6" data-device-control>
+      <span class="val" id="brightnessVal">--</span>
+    </div>
+    <div class="form-row">
+      <label for="autoOff">Auto power-off</label>
+      <select id="autoOff" data-device-control></select>
+      <span class="val"></span>
+    </div>
+    <div class="form-row">
+      <label for="micGain">Microphone gain</label>
+      <input id="micGain" type="range" min="1" max="10" step="1" value="5" data-device-control>
+      <span class="val" id="micGainVal">5</span>
+    </div>
+    <div class="form-row">
+      <label for="sidetone">Sidetone</label>
+      <input id="sidetone" type="range" min="0" max="3" step="1" value="0" data-device-control>
+      <span class="val" id="sidetoneVal">0</span>
+    </div>
+    <div class="inline-checks" id="dialToggles">
+      <label><input id="chatmixToggle" type="checkbox" data-device-control> ChatMix dial reporting</label>
+      <label><input id="sonarToggle" type="checkbox" data-device-control> Base-station icon state</label>
+    </div>
+    <p class="sub" id="dialToggleNote">Sidetone and mic gain are read back from the headset; brightness and auto-off from the base station. ChatMix dial reporting and base-station icon state are write-only and not read back.</p>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>Base-station OLED</h2></div>
+    <div class="oled-controls">
+      <input id="oledText" type="text" maxlength="120" value="COLDSTEEL" placeholder="Text for the 128x64 screen" data-device-control>
+      <select id="oledScale" data-device-control>
+        <option value="1">Scale 1x</option>
+        <option value="2" selected>Scale 2x</option>
+        <option value="3">Scale 3x</option>
+        <option value="4">Scale 4x</option>
+      </select>
+    </div>
+    <div class="inline-checks">
+      <label><input id="oledInvert" type="checkbox" data-device-control> Invert colors</label>
+    </div>
+    <div class="oled-actions">
+      <button id="oledSend" class="primary" data-device-control>Send to OLED</button>
+      <button id="oledRestore" data-device-control>Restore SteelSeries UI</button>
+    </div>
+    <p class="sub oled-hint">Uppercase 5x7 font, auto-wrapped at 128 px. Text, scale and invert are write-only and not read back. CLI equivalent: <code>coldsteel display text "COLDSTEEL" --scale 2</code>.</p>
+  </section>
+
+  <section class="card span-2">
+    <div class="card-head">
+      <h2>Equalizer</h2>
+      <div class="eq-toolbar">
+        <select id="eqPreset" data-device-control></select>
+        <button id="eqApply" class="primary" data-device-control>Apply custom bands</button>
+      </div>
+    </div>
+    <div class="eq-bands" id="eqBands"></div>
+    <p class="sub">Custom bands are -10..+10 dB in 0.5 dB steps. Applying custom bands writes them to the headset and selects custom preset 4; the preset dropdown sets only the preset. Presets and bands are read back from the headset.</p>
+  </section>
+
+  <section class="card span-2">
+    <div class="card-head">
+      <h2>PipeWire mixer</h2>
+      <span id="mixPill" class="pill">Checking mixer</span>
+    </div>
+    <div class="mixer-layout">
+      <div>
+        <div id="channels"></div>
+        <div id="spatialToggles"></div>
+        <div class="balance">
+          <div class="form-row" style="border-bottom:0; padding-bottom:0; grid-template-columns:70px 1fr 48px">
+            <label for="balance">Balance</label>
+            <input id="balance" type="range" min="-100" max="100" step="1" value="0">
+            <span class="val" id="balanceVal">0</span>
+          </div>
+          <div class="balance-labels"><span>Game</span><span>Chat</span></div>
+        </div>
+        <div class="notice" id="mixNote"></div>
+      </div>
+      <div class="target-box">
+        <h3>Dial</h3>
+        <select id="dialMode">
+          <option value="chatmix">ChatMix + volume (dial button toggles)</option>
+          <option value="volume">Output volume only</option>
+        </select>
+        <p class="tiny" style="margin-top:8px">ChatMix mode enables base-station ChatMix/base-station icon reporting: the dial button toggles the display between ChatMix and volume. Both are handled live — ChatMix adjusts Game/Chat levels, volume sets the selected output sink. Volume-only disables ChatMix and maps the dial only to the sink. Useful when a 3.5 mm line-out feeds monitors.</p>
+        <h3 style="margin-top:16px">Output target</h3>
+        <select id="targetSelect"></select>
+        <div class="tiny" id="targetInfo" style="margin-top:8px"></div>
+        <h3 style="margin-top:16px">Default sink</h3>
+        <div class="defaults">
+          <button data-default="game">Game</button>
+          <button data-default="chat">Chat</button>
+          <button data-default="media">Media</button>
+          <button data-default="aux">Aux</button>
+        </div>
+        <p class="tiny" style="margin-top:10px">Apps routed to a ColdSteel channel play into the selected target. For an analog Nova 1, pick the motherboard or USB-DAC output as target.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="card span-2">
+    <div class="card-head">
+      <h2>Profiles</h2>
+      <span class="tiny" id="profileCount"></span>
+    </div>
+    <div class="mixer-layout">
+      <div>
+        <div class="profile-list" id="profileList"></div>
+        <p class="sub">Profiles snapshot the mixer channels, target sink and dial mode (and optionally device settings on import). Export downloads a portable JSON file. Auto-activation: assign process names/globs such as <code>cs2.exe</code>; <code>coldsteel mix run</code> applies them while the matching process is running.</p>
+      </div>
+      <div class="target-box profile-form">
+        <h3>Save current settings</h3>
+        <input id="profileName" type="text" maxlength="64" placeholder="Profile name">
+        <input id="profileMatch" type="text" placeholder="Match processes (optional): cs2.exe, dota2">
+        <div class="row"><button id="profileSave" class="primary">Save current</button></div>
+        <h3 style="margin-top:16px">Import / export</h3>
+        <input id="profileFile" type="file" accept=".json,application/json">
+        <div class="row"><button id="profileImport">Import profile</button></div>
+        <p class="tiny" style="margin-top:10px">Save captures the current mixer settings. Import validates schema, channels, target and device ranges before saving; use Export on a row to share a profile.</p>
+      </div>
+    </div>
+  </section>
+</main>
+<p class="about">
+  ColdSteel is MIT licensed and free to use. Support is optional.
+  <a href="https://github.com/distantsoil/ColdSteel">GitHub</a>
+  · <a href="https://ko-fi.com/distantsoil">Ko-fi</a>
+  · <a href="https://donate.stripe.com/00wfZg3Hhgk3bV5eFw3Je00">Stripe</a>
+</p>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const $ = (sel) => document.querySelector(sel);
+const channelNames = ["game", "chat", "media", "aux"];
+let toastTimer = null;
+let lastConnected = null;
+let lastMixAvailable = null;
+let lastProfilesKey = "";
+let eqDirty = false;
+
+function toast(message, bad) {
+  const el = $("#toast");
+  el.textContent = message;
+  el.className = "toast show" + (bad ? " bad" : "");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.className = "toast"; }, 3200);
+}
+
+async function api(path, body) {
+  const options = body === undefined ? {} : {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+  const res = await fetch(path, options);
+  let data = {};
+  try { data = await res.json(); } catch (e) {}
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+
+async function send(path, body, okMessage) {
+  try {
+    const data = await api(path, body);
+    render(data, true);
+    if (okMessage) toast(okMessage);
+    return true;
+  } catch (err) {
+    toast(err.message || String(err), true);
+    refresh();
+    return false;
+  }
+}
+
+function setText(sel, text) { const el = $(sel); if (el) el.textContent = text; }
+function setBar(sel, pct) { const el = $(sel); if (el) el.style.width = Math.max(0, Math.min(100, pct)) + "%"; }
+function balanceFromLevels(game, chat) {
+  if (game >= chat) return Math.max(-100, Math.min(0, chat - 100));
+  return Math.max(0, Math.min(100, 100 - game));
+}
+
+function buildStaticControls() {
+  // Auto-off options come from the server state; seed with defaults until then.
+  const auto = $("#autoOff");
+  if (auto.options.length === 0) {
+    ["never", "1 min", "5 min", "10 min", "15 min", "30 min", "60 min"].forEach((label, i) => {
+      const o = document.createElement("option"); o.value = String(i); o.textContent = label; auto.appendChild(o);
+    });
+  }
+  const eqPreset = $("#eqPreset");
+  if (eqPreset.options.length === 0) {
+    for (let i = 0; i <= 18; i++) {
+      const o = document.createElement("option"); o.value = String(i);
+      o.textContent = i === 4 ? "Preset 4 (custom)" : "Preset " + i;
+      eqPreset.appendChild(o);
+    }
+    eqPreset.value = "4";
+  }
+  const eqBands = $("#eqBands");
+  if (eqBands.children.length === 0) {
+    for (let i = 0; i < 10; i++) {
+      const wrap = document.createElement("div"); wrap.className = "band";
+      const name = document.createElement("span"); name.className = "name"; name.textContent = "B" + (i + 1);
+      const input = document.createElement("input");
+      input.type = "range"; input.min = "-10"; input.max = "10"; input.step = "0.5"; input.value = "0";
+      input.id = "eqBand" + i; input.dataset.deviceControl = "";
+      const db = document.createElement("span"); db.className = "db"; db.id = "eqBandVal" + i; db.textContent = "0.0";
+      input.addEventListener("input", () => { db.textContent = Number(input.value).toFixed(1); eqDirty = true; });
+      wrap.append(name, input, db); eqBands.appendChild(wrap);
+    }
+  }
+  const channels = $("#channels");
+  if (channels.children.length === 0) {
+    const labels = { game: "Game", chat: "Chat", media: "Media", aux: "Aux" };
+    channelNames.forEach((ch) => {
+      const row = document.createElement("div"); row.className = "channel";
+      const label = document.createElement("label"); label.htmlFor = "ch-" + ch; label.textContent = labels[ch];
+      const input = document.createElement("input");
+      input.type = "range"; input.min = "0"; input.max = "100"; input.step = "1"; input.value = "100"; input.id = "ch-" + ch;
+      const pct = document.createElement("span"); pct.className = "pct"; pct.id = "chVal-" + ch; pct.textContent = "100%";
+      const dot = document.createElement("span"); dot.className = "dot"; dot.id = "dot-" + ch; dot.title = "Mixer sink running";
+      input.addEventListener("input", () => { pct.textContent = input.value + "%"; });
+      input.addEventListener("change", () => send("/api/mixer", { channel: ch, percent: Number(input.value) }));
+      row.append(label, input, pct, dot); channels.appendChild(row);
+    });
+  }
+  const spatialToggles = $("#spatialToggles");
+  if (spatialToggles && spatialToggles.children.length === 0) {
+    ["game", "media", "aux"].forEach((ch) => {
+      const label = document.createElement("label");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.id = "spatial-" + ch;
+      box.addEventListener("change", () => send("/api/mixer", { channel: ch, spatial: box.checked }));
+      label.append(box, document.createTextNode(" " + ch + " spatial audio"));
+      spatialToggles.appendChild(label);
+    });
+  }
+  const target = $("#targetSelect");
+  target.addEventListener("change", () => send("/api/mixer", { target: target.value }));
+}
+
+function wireEvents() {
+  document.querySelectorAll("[data-anc]").forEach((btn) => {
+    btn.addEventListener("click", () => send("/api/device/settings", { anc: btn.dataset.anc }));
+  });
+  const bind = (id, valId, payloadKey, fmt) => {
+    const el = $(id);
+    el.addEventListener("input", () => { setText(valId, fmt ? fmt(el.value) : el.value); });
+    el.addEventListener("change", () => send("/api/device/settings", { [payloadKey]: Number(el.value) }));
+  };
+  bind("#brightness", "#brightnessVal", "brightness");
+  bind("#micGain", "#micGainVal", "mic_gain");
+  bind("#sidetone", "#sidetoneVal", "sidetone");
+  $("#autoOff").addEventListener("change", () => send("/api/device/settings", { auto_off: Number($("#autoOff").value) }));
+  $("#chatmixToggle").addEventListener("change", () => send("/api/device/settings", { chatmix_reporting: $("#chatmixToggle").checked }));
+  $("#sonarToggle").addEventListener("change", () => send("/api/device/settings", { sonar_icon: $("#sonarToggle").checked }));
+  $("#eqPreset").addEventListener("change", async () => {
+    if (await send("/api/device/settings", { eq_preset: Number($("#eqPreset").value) }, "EQ preset sent")) eqDirty = false;
+  });
+  $("#eqApply").addEventListener("click", async () => {
+    const bands = [];
+    for (let i = 0; i < 10; i++) bands.push(Number($("#eqBand" + i).value));
+    if (await send("/api/device/settings", { eq_bands: bands }, "Custom EQ sent")) eqDirty = false;
+  });
+  $("#oledSend").addEventListener("click", () => {
+    send("/api/display", {
+      action: "text", text: $("#oledText").value, scale: Number($("#oledScale").value), invert: $("#oledInvert").checked,
+    }, "Sent to OLED");
+  });
+  $("#oledRestore").addEventListener("click", () => send("/api/display", { action: "restore" }, "SteelSeries UI restored"));
+  $("#balance").addEventListener("input", () => { setText("#balanceVal", $("#balance").value); });
+  $("#balance").addEventListener("change", () => send("/api/mixer", { balance: Number($("#balance").value) }));
+  $("#dialMode").addEventListener("change", () => send("/api/mixer", { dial_mode: $("#dialMode").value }, "Dial mode updated"));
+  document.querySelectorAll("[data-default]").forEach((btn) => {
+    btn.addEventListener("click", () => send("/api/mixer", { default: btn.dataset.default }, "Default sink set"));
+  });
+  $("#profileSave").addEventListener("click", () => {
+    const name = $("#profileName").value.trim();
+    if (!name) { toast("Enter a profile name", true); return; }
+    const match = $("#profileMatch").value.split(/[, \t]+/).map((s) => s.trim()).filter(Boolean);
+    sendProfile({ action: "save", name, match }, "Profile saved");
+  });
+  $("#profileImport").addEventListener("click", async () => {
+    const input = $("#profileFile");
+    const file = input.files[0];
+    if (!file) { toast("Choose a JSON profile file", true); return; }
+    let profile;
+    try {
+      profile = JSON.parse(await file.text());
+    } catch (err) {
+      toast("Invalid JSON: " + err.message, true);
+      return;
+    }
+    await sendProfile({ action: "import", profile }, "Profile imported");
+    input.value = "";
+  });
+}
+
+function setDeviceControlsEnabled(enabled) {
+  document.querySelectorAll("[data-device-control]").forEach((el) => { el.disabled = !enabled; });
+}
+
+function render(data, forceSync) {
+  setText("#version", "v" + data.version);
+  const dev = data.device;
+  const online = !!dev.connected;
+  setText("#deviceName", dev.description || "Arctis Nova Pro Wireless");
+  const pill = $("#connPill");
+  pill.textContent = online ? "Base station online" : "Base station offline";
+  pill.className = "pill " + (online ? "ok" : "bad");
+  const sync = !!forceSync || lastConnected !== online;
+  lastConnected = online;
+  setDeviceControlsEnabled(online);
+
+  if (online && dev.status) {
+    const s = dev.status;
+    if (s.headset.online) {
+      setText("#headsetPct", s.headset.percent + "%");
+      setBar("#headsetBar", s.headset.percent);
+      $("#headsetBarWrap").style.display = "";
+    } else {
+      setText("#headsetPct", "offline");
+      setBar("#headsetBar", 0);
+      $("#headsetBarWrap").style.display = "none";
+    }
+    setText("#headsetState", s.headset.charging ? "Charging" : (s.headset.online ? "Online" : "Offline"));
+    setText("#sparePct", s.spare.percent + "%");
+    setBar("#spareBar", s.spare.percent);
+    setText("#spareState", !s.spare.present ? "Empty" : (s.spare.charging ? "Charging" : "Idle"));
+    document.querySelectorAll("[data-anc]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.anc === s.noise_control);
+    });
+    const brightness = $("#brightness");
+    if (sync || document.activeElement !== brightness) {
+      brightness.value = s.brightness;
+      setText("#brightnessVal", s.brightness);
+    }
+    const auto = $("#autoOff");
+    if (sync || document.activeElement !== auto) auto.value = String(s.auto_off_value);
+    const audio = dev.audio;
+    if (audio) {
+      const mic = $("#micGain");
+      if (sync || document.activeElement !== mic) {
+        mic.value = audio.mic_volume;
+        setText("#micGainVal", audio.mic_volume);
+      }
+      const side = $("#sidetone");
+      if (sync || document.activeElement !== side) {
+        side.value = audio.sidetone;
+        setText("#sidetoneVal", audio.sidetone);
+      }
+      const eqPreset = $("#eqPreset");
+      if (sync || document.activeElement !== eqPreset) eqPreset.value = String(audio.eq_preset);
+      if (Array.isArray(audio.eq_bands) && !eqDirty) {
+        for (let i = 0; i < 10; i++) {
+          const band = $("#eqBand" + i);
+          if (!band || (!sync && document.activeElement === band)) continue;
+          const db = Number(audio.eq_bands[i]);
+          if (!Number.isFinite(db)) continue;
+          band.value = db;
+          setText("#eqBandVal" + i, db.toFixed(1));
+        }
+      }
+    }
+  } else {
+    setText("#headsetPct", "--"); setBar("#headsetBar", 0); setText("#headsetState", "--");
+    $("#headsetBarWrap").style.display = "";
+    setText("#sparePct", "--"); setBar("#spareBar", 0); setText("#spareState", "--");
+    document.querySelectorAll("[data-anc]").forEach((btn) => btn.classList.remove("active"));
+    setText("#brightnessVal", "--");
+  }
+
+  const mix = data.mixer;
+  const mixPill = $("#mixPill");
+  if (mix.running) { mixPill.textContent = "Mixer running"; mixPill.className = "pill ok"; }
+  else if (mix.available) { mixPill.textContent = "Mixer stopped"; mixPill.className = "pill warn"; }
+  else { mixPill.textContent = "Mixer unavailable"; mixPill.className = "pill bad"; }
+  const dialToggles = $("#dialToggles");
+  const dialNote = $("#dialToggleNote");
+  if (mix.running) {
+    dialToggles.style.display = "none";
+    dialNote.textContent = "Sidetone, mic gain and EQ are read back from the headset. mix run owns ChatMix reporting and the base-station icon while it is running. Brightness and auto-off are read back from the base station.";
+  } else {
+    dialToggles.style.display = "";
+    dialNote.textContent = "Sidetone, mic gain, EQ preset and bands, brightness and auto-off are read back. ChatMix dial reporting and base-station icon state are write-only and not read back.";
+  }
+  let note = "";
+  if (!mix.available) note = "Mixer unavailable: " + (mix.error || "PipeWire tools are not available on this host.");
+  else if (!mix.running) note = "Settings are saved; run `coldsteel mix run` (or start coldsteel-mixer.service) to activate them.";
+  setText("#mixNote", note);
+  const mixSync = !!forceSync || lastMixAvailable !== mix.available;
+  lastMixAvailable = mix.available;
+
+  const channels = mix.state.channels;
+  channelNames.forEach((ch) => {
+    const input = $("#ch-" + ch);
+    const value = Math.round(channels[ch]);
+    if (mixSync || document.activeElement !== input) {
+      input.value = String(value);
+      setText("#chVal-" + ch, value + "%");
+    }
+    const dot = $("#dot-" + ch);
+    dot.classList.toggle("on", !!(mix.sinks_running && mix.sinks_running[ch]));
+  });
+  ["game", "media", "aux"].forEach((ch) => {
+    const box = $("#spatial-" + ch);
+    if (!box) return;
+    const on = !!(mix.state.sonar && mix.state.sonar[ch] && mix.state.sonar[ch].spatial);
+    if (mixSync || document.activeElement !== box) box.checked = on;
+  });
+  const balance = balanceFromLevels(Number(channels.game), Number(channels.chat));
+  const balInput = $("#balance");
+  if (mixSync || document.activeElement !== balInput) {
+    balInput.value = String(balance);
+    setText("#balanceVal", balance);
+  }
+
+  const dialMode = $("#dialMode");
+  if (mixSync || document.activeElement !== dialMode) {
+    dialMode.value = mix.state.dial_mode || "chatmix";
+  }
+
+  const targetSelect = $("#targetSelect");
+  const wanted = mix.state.target || "auto";
+  const options = ['<option value="auto">Auto (Arctis base station)</option>'];
+  (mix.sinks || []).forEach((name) => {
+    const esc = name.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+    options.push('<option value="' + esc + '">' + esc + "</option>");
+  });
+  const optionsHtml = options.join("");
+  if (targetSelect.dataset.options !== optionsHtml) {
+    targetSelect.innerHTML = optionsHtml;
+    targetSelect.dataset.options = optionsHtml;
+  }
+  if (mixSync || document.activeElement !== targetSelect) targetSelect.value = wanted;
+  targetSelect.disabled = !mix.available;
+  targetSelect.options[0].textContent = "Auto" + (mix.effective_target ? " (" + mix.effective_target + ")" : " (Arctis base station)");
+  const info = [];
+  if (mix.effective_target) {
+    const vol = (mix.output_volume === null || mix.output_volume === undefined) ? "" : " · Sink volume: " + mix.output_volume + "%";
+    info.push("Routing into: " + mix.effective_target + vol);
+  }
+  if (mix.default_sink) info.push("Desktop default: " + mix.default_sink);
+  setText("#targetInfo", info.join(" · "));
+  document.querySelectorAll("[data-default]").forEach((btn) => { btn.disabled = !mix.running; });
+  renderProfiles(data.profiles || []);
+}
+
+function exportProfile(slug, profile) {
+  const blob = new Blob([JSON.stringify(profile, null, 2) + "\n"], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "coldsteel-" + slug + ".json";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+async function sendProfile(body, okMsg) {
+  try {
+    const data = await api("/api/profiles", body);
+    lastProfilesKey = "";
+    render(data, true);
+    if (okMsg) toast(okMsg);
+  } catch (err) {
+    if (!body.force && /already exists/.test(err.message) && confirm(err.message + "\nReplace the existing profile?")) {
+      return sendProfile({ ...body, force: true }, okMsg);
+    }
+    toast(err.message || String(err), true);
+  }
+}
+
+function renderProfiles(profiles) {
+  const list = $("#profileList");
+  const key = JSON.stringify(profiles);
+  if (key === lastProfilesKey) return;
+  lastProfilesKey = key;
+  list.textContent = "";
+  setText("#profileCount", profiles.length + (profiles.length === 1 ? " profile" : " profiles"));
+  if (profiles.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "tiny";
+    empty.textContent = "No profiles yet. Configure the mixer, then save the current settings on the right.";
+    list.appendChild(empty);
+    return;
+  }
+  profiles.forEach((entry) => {
+    const p = entry.profile;
+    const slug = entry.slug;
+    const row = document.createElement("div");
+    row.className = "profile-row";
+    const info = document.createElement("div");
+    const name = document.createElement("div");
+    name.className = "name";
+    name.textContent = p.name;
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    const match = (p.match || []).length ? p.match.join(", ") : "no process match";
+    const ch = p.mixer.channels;
+    meta.textContent = match + " · game " + ch.game + "% · chat " + ch.chat + "% · media " + ch.media + "% · aux " + ch.aux + "% · " + p.mixer.dial_mode;
+    info.append(name, meta);
+    const actions = document.createElement("div");
+    actions.className = "profile-actions";
+    const apply = document.createElement("button");
+    apply.className = "primary";
+    apply.textContent = "Apply";
+    apply.addEventListener("click", () => sendProfile({ action: "apply", name: slug }, "Profile applied"));
+    const exp = document.createElement("button");
+    exp.textContent = "Export";
+    exp.addEventListener("click", () => exportProfile(slug, p));
+    const del = document.createElement("button");
+    del.textContent = "Delete";
+    del.addEventListener("click", () => {
+      if (confirm('Delete profile "' + p.name + '"?')) sendProfile({ action: "delete", name: slug }, "Profile deleted");
+    });
+    actions.append(apply, exp, del);
+    row.append(info, actions);
+    list.appendChild(row);
+  });
+}
+
+async function refresh(forceSync) {
+  try {
+    const data = await api("/api/state");
+    render(data, forceSync);
+  } catch (err) {
+    const pill = $("#connPill");
+    pill.textContent = "Control panel offline";
+    pill.className = "pill bad";
+  }
+}
+
+buildStaticControls();
+wireEvents();
+refresh(true);
+setInterval(() => refresh(false), 1500);
+</script>
+</body>
+</html>

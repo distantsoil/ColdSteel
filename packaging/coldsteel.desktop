@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ColdSteel
+Comment=Linux control and PipeWire mixer for SteelSeries Arctis headsets
+Exec=coldsteel gui
+Icon=coldsteel
+StartupWMClass=coldsteel
+StartupNotify=true
+Terminal=false
+Categories=AudioVideo;Audio;

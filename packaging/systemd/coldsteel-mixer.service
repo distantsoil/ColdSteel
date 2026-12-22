@@ -1,0 +1,16 @@
+[Unit]
+Description=ColdSteel PipeWire mixer, dial and profile daemon for SteelSeries Arctis
+Wants=pipewire.service pipewire-pulse.service wireplumber.service
+After=pipewire.service pipewire-pulse.service wireplumber.service
+PartOf=pipewire.service
+StartLimitIntervalSec=0
+
+[Service]
+# For the system package (Arch/CachyOS): binary is /usr/bin/coldsteel.
+# This path is package-managed; update via pacman, not the in-app updater.
+ExecStart=/usr/bin/coldsteel mix run
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,11 @@
+# ColdSteel: allow non-root access to the Arctis Nova Pro Wireless base station.
+# Install: sudo cp packaging/udev/70-coldsteel.rules /etc/udev/rules.d/
+# 70- sorts before 73-seat-late.rules, where systemd's uaccess builtin runs.
+#          sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# Arctis Nova Pro Wireless
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="12e0", MODE="0660", TAG+="uaccess"
+# Arctis Nova Pro Wireless (Xbox)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="12e5", MODE="0660", TAG+="uaccess"
+# Arctis Nova Pro Wireless (Xbox, white)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="225d", MODE="0660", TAG+="uaccess"

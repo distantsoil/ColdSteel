@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <clipPath id="tile"><rect x="20" y="20" width="984" height="984" rx="228"/></clipPath>
+    <radialGradient id="bg" cx="360" cy="290" r="780" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3b3d41"/>
+      <stop offset="0.35" stop-color="#1e1f22"/>
+      <stop offset="0.72" stop-color="#0c0c0e"/>
+      <stop offset="1" stop-color="#050506"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="20" y1="20" x2="1004" y2="1004" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8d969e" stop-opacity="0.75"/>
+      <stop offset="0.35" stop-color="#43474b" stop-opacity="0.35"/>
+      <stop offset="0.7" stop-color="#191a1c" stop-opacity="0.4"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0.65"/>
+    </linearGradient>
+    <pattern id="hatch" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+      <rect width="1.4" height="10" fill="#ffffff" opacity="0.04"/>
+    </pattern>
+    <filter id="grain" x="0" y="0" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.8" numOctaves="3" seed="9"/>
+      <feColorMatrix type="matrix" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 0.1 0"/>
+    </filter>
+    <linearGradient id="steel" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.28" stop-color="#d5dde4"/>
+      <stop offset="0.58" stop-color="#7e8a94"/>
+      <stop offset="0.82" stop-color="#c9d3db"/>
+      <stop offset="1" stop-color="#4e565e"/>
+    </linearGradient>
+    <linearGradient id="cup" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#33373c"/>
+      <stop offset="0.45" stop-color="#17191c"/>
+      <stop offset="1" stop-color="#08090a"/>
+    </linearGradient>
+    <linearGradient id="orange" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff9a52"/>
+      <stop offset="0.35" stop-color="#ff5a0a"/>
+      <stop offset="1" stop-color="#e64500"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ff4d00" stop-opacity="0.65"/>
+      <stop offset="1" stop-color="#ff4d00" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="soft" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="4"/></filter>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="16" stdDeviation="18" flood-color="#000000" flood-opacity="0.65"/></filter>
+    <clipPath id="lip">
+      <path d="M40 84 L55 84 A17 6 0 0 0 89 84 L104 84 L104 116 L40 116 Z"/>
+      <path d="M152 84 L167 84 A17 6 0 0 0 201 84 L216 84 L216 116 L152 116 Z"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#tile)">
+    <rect x="20" y="20" width="984" height="984" fill="url(#bg)"/>
+    <rect x="20" y="20" width="984" height="984" fill="url(#hatch)"/>
+    <rect x="20" y="20" width="984" height="984" filter="url(#grain)" opacity="0.65"/>
+    <ellipse cx="512" cy="890" rx="330" ry="72" fill="#000000" opacity="0.55" filter="url(#soft)"/>
+    <ellipse cx="520" cy="860" rx="220" ry="36" fill="#ff4d00" opacity="0.12" filter="url(#soft)"/>
+    <g transform="translate(512 512) scale(3.25) translate(-128 -128)" filter="url(#shadow)">
+      <rect x="34" y="88" width="188" height="160" rx="72" fill="#0a0b0c"/>
+      <rect x="46" y="86" width="164" height="158" rx="68" fill="url(#cup)" stroke="#a9b4bd" stroke-width="9"/>
+      <rect x="58" y="98" width="140" height="134" rx="58" fill="none" stroke="#000000" stroke-width="6" opacity="0.8"/>
+      <rect x="66" y="106" width="124" height="118" rx="50" fill="#1b1e21" stroke="#5c656d" stroke-width="3"/>
+      <path d="M72 168 C76 132 98 110 128 108" fill="none" stroke="#ffffff" stroke-width="4" opacity="0.30" filter="url(#soft)"/>
+      <circle cx="128" cy="150" r="48" fill="url(#glow)"/>
+      <path d="M128 124 C141 124 151 134 151 147 C151 158 144 166 137 169 L141 196 C142 202 136 206 128 206 C120 206 114 202 115 196 L119 169 C112 166 105 158 105 147 C105 134 115 124 128 124 Z" fill="url(#orange)" stroke="#ff7a2c" stroke-width="2.5"/>
+      <ellipse cx="122" cy="140" rx="8" ry="6" fill="#ffe1c8" opacity="0.65" transform="rotate(-25 122 140)"/>
+      <!-- collar caps with open bores -->
+      <rect x="44" y="80" width="56" height="30" rx="13" fill="url(#steel)" stroke="#070809" stroke-width="6"/>
+      <rect x="156" y="80" width="56" height="30" rx="13" fill="url(#steel)" stroke="#070809" stroke-width="6"/>
+      <ellipse cx="72" cy="84" rx="17" ry="6" fill="#060708" stroke="#c7d1d8" stroke-width="2"/>
+      <ellipse cx="184" cy="84" rx="17" ry="6" fill="#060708" stroke="#c7d1d8" stroke-width="2"/>
+      <!-- shackle legs seat into the bores -->
+      <path d="M72 94 L72 62 A56 56 0 0 1 184 62 L184 94" fill="none" stroke="#050607" stroke-width="38" stroke-linecap="butt"/>
+      <path d="M72 94 L72 62 A56 56 0 0 1 184 62 L184 94" fill="none" stroke="url(#steel)" stroke-width="28" stroke-linecap="butt"/>
+      <path d="M62 98 L62 60 A64 64 0 0 1 152 12" fill="none" stroke="#ffffff" stroke-width="4.5" stroke-linecap="round" opacity="0.9" filter="url(#soft)"/>
+      <path d="M109 14 A56 56 0 0 1 184 62" fill="none" stroke="#ffffff" stroke-width="2.5" opacity="0.75"/>
+      <!-- front lips overlap the seated legs -->
+      <g clip-path="url(#lip)">
+        <rect x="44" y="80" width="56" height="30" rx="13" fill="url(#steel)" stroke="#070809" stroke-width="6"/>
+        <rect x="156" y="80" width="56" height="30" rx="13" fill="url(#steel)" stroke="#070809" stroke-width="6"/>
+      </g>
+      <path d="M57 82 A15 5 0 0 0 87 82" fill="none" stroke="#000000" stroke-width="3.5" opacity="0.42"/>
+      <path d="M55 84 A17 6 0 0 0 89 84" fill="none" stroke="#dfe7ed" stroke-width="2.2"/>
+      <path d="M169 82 A15 5 0 0 0 199 82" fill="none" stroke="#000000" stroke-width="3.5" opacity="0.42"/>
+      <path d="M167 84 A17 6 0 0 0 201 84" fill="none" stroke="#dfe7ed" stroke-width="2.2"/>
+    </g>
+  </g>
+  <rect x="23" y="23" width="978" height="978" rx="226" fill="none" stroke="url(#rim)" stroke-width="5"/>
+  <path d="M70 300 C74 120 160 56 350 50" fill="none" stroke="#ffffff" stroke-width="3" opacity="0.22"/>
+</svg>

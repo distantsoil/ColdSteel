@@ -1,0 +1,43 @@
+# Maintainer: Mark Crowle-Groves
+# Local development package: run `makepkg -si` from packaging/arch.
+# For AUR, replace source=() with a release tarball and checksum.
+# Installs /usr/bin/coldsteel, which is package-managed: the in-app updater
+# refuses to self-update it, so upgrades come from pacman / this PKGBUILD.
+pkgname=coldsteel
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Linux control and PipeWire mixer for SteelSeries Arctis headsets"
+arch=('x86_64' 'aarch64')
+url="https://github.com/distantsoil/ColdSteel"
+license=('MIT')
+depends=('gcc-libs' 'fontconfig' 'libpulse' 'pipewire' 'pipewire-pulse' 'wireplumber' 'libmysofa' 'libxkbcommon' 'vulkan-icd-loader' 'wayland' 'libx11' 'curl')
+optdepends=('gpu-screen-recorder: instant replay buffer' 'noise-suppression-for-voice: microphone noise suppression')
+makedepends=('rust' 'pkgconf')
+source=()
+sha256sums=()
+
+prepare() {
+  cd "$startdir/../.."
+  cargo fetch --locked
+}
+
+build() {
+  cd "$startdir/../.."
+  cargo build --release --frozen --locked --bin coldsteel
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 target/release/coldsteel "$pkgdir/usr/bin/coldsteel"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 packaging/udev/70-coldsteel.rules \
+    "$pkgdir/usr/lib/udev/rules.d/70-coldsteel.rules"
+  install -Dm644 packaging/systemd/coldsteel-mixer.service \
+    "$pkgdir/usr/lib/systemd/user/coldsteel-mixer.service"
+  install -Dm644 packaging/coldsteel.desktop \
+    "$pkgdir/usr/share/applications/coldsteel.desktop"
+  for size in 16 24 32 48 64 128 256 512; do
+    install -Dm644 "assets/linux/coldsteel-${size}.png" \
+      "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/coldsteel.png"
+  done
+}
