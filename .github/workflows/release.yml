@@ -10,7 +10,7 @@ jobs:
   validate:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Tag matches Cargo version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -28,7 +28,7 @@ jobs:
         os: [ubuntu-22.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Linux GUI build dependencies
         if: runner.os == 'Linux'
@@ -71,7 +71,7 @@ jobs:
             binary: coldsteel
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Linux GUI build dependencies
         if: runner.os == 'Linux'
