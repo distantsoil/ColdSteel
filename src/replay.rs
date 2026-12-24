@@ -619,25 +619,24 @@ fn list_clips_in(dir: &Path) -> Vec<SavedClip> {
 }
 
 pub fn open_path(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        let mut child = Command::new("xdg-open")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("xdg-open {}: {e}", path.display()))?;
-        thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Err("opening files requires Linux".into())
-    }
+    let opener = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut child = Command::new(opener)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{opener} {}: {e}", path.display()))?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 pub fn open_folder() -> Result<(), String> {

@@ -54,6 +54,10 @@ pub const NO_OUTPUTS: &str = if cfg!(target_os = "linux") {
     "no audio output device found"
 };
 
+/// EQ, spatial audio, noise suppression and per-channel outputs need PipeWire.
+pub const HAS_EFFECTS: bool = cfg!(target_os = "linux");
+pub const NO_EFFECTS: &str = "Channel EQ, spatial audio, microphone effects and per-channel outputs need the Linux mixer. Headset EQ on the Engine page works here.";
+
 const DIAL_MIN_INTERVAL: Duration = Duration::from_millis(60);
 const STREAM_SCAN: Duration = Duration::from_millis(500);
 const DEVICE_RETRY: Duration = Duration::from_secs(2);
@@ -2363,6 +2367,38 @@ impl Drop for MixerDaemon {
             if cache.pid == std::process::id() {
                 remove_device_cache(&self.cache_path);
             }
+        }
+    }
+}
+
+/// Runs the daemon on a thread inside the desktop app until dropped. If a
+/// separate `mix run` already holds the lock, that one stays in charge.
+#[cfg(not(target_os = "linux"))]
+pub struct HostedMixer {
+    stop: std::sync::Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl HostedMixer {
+    pub fn spawn() -> Self {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = thread::spawn(move || {
+            if let Err(e) = MixerDaemon::new(None, None, None).run_until(&flag) {
+                eprintln!("coldsteel: {e}");
+            }
+        });
+        Self { stop, thread: Some(thread) }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for HostedMixer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }

@@ -70,13 +70,7 @@ pub fn run(tray: bool) -> Result<(), String> {
         let _ = FreeConsole();
     }
     let desktop_cfg = crate::desktop::load_config();
-    #[cfg(target_os = "linux")]
     let start_hidden = tray && desktop_cfg.tray_enabled;
-    #[cfg(not(target_os = "linux"))]
-    let start_hidden = {
-        let _ = tray;
-        false
-    };
     let allow_close = Arc::new(AtomicBool::new(false));
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1440.0, 900.0])
@@ -313,7 +307,6 @@ struct Gui {
     device_sync_guard: Option<Instant>,
     last_refresh: Instant,
     last_replay_refresh: Instant,
-    #[cfg(target_os = "linux")]
     last_tray_refresh: Instant,
     presets_cache: Option<(Option<std::time::SystemTime>, presets::PresetLibrary)>,
     message: String,
@@ -391,8 +384,10 @@ struct Gui {
     desktop_cfg: crate::desktop::DesktopConfig,
     allow_close: Arc<AtomicBool>,
     pending_hide: bool,
-    #[cfg(target_os = "linux")]
     tray_handle: Option<crate::tray::TrayHandle>,
+    /// Without a user service to run it, the window hosts the mixer daemon.
+    #[cfg(not(target_os = "linux"))]
+    hosted_mixer: Option<mixer::HostedMixer>,
     gamesense_handle: Option<crate::gamesense::GameSenseHandle>,
     gamesense_error: Option<String>,
     gamesense_port_text: String,
@@ -452,24 +447,14 @@ fn replay_status() -> ReplayStatus {
         status.running = false;
         status.ready = false;
         status.error = Some(
-            "Instant replay is only available on Linux with gpu-screen-recorder.".into(),
+            "Instant replay is not available on this platform yet.".into(),
         );
         status
     }
 }
 
 fn mixer_unavailable_message(error: Option<&str>) -> String {
-    #[cfg(target_os = "linux")]
-    {
-        error
-            .unwrap_or("PipeWire mixer status unavailable")
-            .to_string()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = error;
-        "The PipeWire audio mixer is only available on Linux.".into()
-    }
+    error.unwrap_or("Mixer status unavailable").to_string()
 }
 
 impl Gui {
@@ -509,7 +494,6 @@ impl Gui {
             last_replay_refresh: Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(Instant::now),
-            #[cfg(target_os = "linux")]
             last_tray_refresh: Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(Instant::now),
@@ -588,8 +572,9 @@ impl Gui {
             desktop_cfg,
             allow_close,
             pending_hide: start_hidden,
-            #[cfg(target_os = "linux")]
             tray_handle: None,
+            #[cfg(not(target_os = "linux"))]
+            hosted_mixer: Some(mixer::HostedMixer::spawn()),
             gamesense_handle: None,
             gamesense_error: None,
             gamesense_port_text,
@@ -663,7 +648,6 @@ impl Gui {
                 _ => {}
             }
         }
-        #[cfg(target_os = "linux")]
         if gui.desktop_cfg.tray_enabled {
             match crate::tray::TrayHandle::start(ctx.clone(), gui.allow_close.clone()) {
                 Ok(handle) => gui.tray_handle = Some(handle),
@@ -685,26 +669,14 @@ impl Gui {
     }
 
     fn tray_active(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            self.tray_handle.is_some()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
-        }
+        self.tray_handle.is_some()
     }
 
     fn hide_main_window(&self, ctx: &egui::Context) {
-        #[cfg(target_os = "linux")]
         if self.pending_hide {
             crate::tray::hide_main_window_startup(ctx);
         } else {
             crate::tray::hide_main_window(ctx);
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = ctx;
         }
     }
 
@@ -731,7 +703,6 @@ impl Gui {
             }
         }
         self.poll_update();
-        #[cfg(target_os = "linux")]
         if self.last_tray_refresh.elapsed() >= Duration::from_secs(1) {
             self.last_tray_refresh = Instant::now();
             if let Some(handle) = &self.tray_handle {
@@ -1170,7 +1141,9 @@ impl Drop for Gui {
         if let Some(handle) = self.gamesense_handle.take() {
             handle.stop();
         }
-        #[cfg(target_os = "linux")]
+        // Joins the daemon so app volumes are restored before the process exits.
+        #[cfg(not(target_os = "linux"))]
+        drop(self.hosted_mixer.take());
         if let Some(handle) = self.tray_handle.take() {
             handle.shutdown();
         }
@@ -1178,6 +1151,12 @@ impl Drop for Gui {
 }
 
 impl eframe::App for Gui {
+    /// Quitting from the macOS menu may end the process without dropping `self`.
+    #[cfg(not(target_os = "linux"))]
+    fn on_exit(&mut self) {
+        drop(self.hosted_mixer.take());
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.pending_hide {
             self.hide_main_window(ctx);
@@ -3124,14 +3103,20 @@ impl Gui {
             SonarTab::Mixer => self.sonar_mixer(ui),
             tab => {
                 if let Some(channel) = tab.channel() {
-                    self.sonar_channel_page(ui, channel);
+                    if !mixer::HAS_EFFECTS {
+                        ui.label(RichText::new(mixer::NO_EFFECTS).size(12.0).color(WARN));
+                        ui.add_space(6.0);
+                    }
+                    ui.add_enabled_ui(mixer::HAS_EFFECTS, |ui| {
+                        self.sonar_channel_page(ui, channel)
+                    });
                 }
             }
         });
     }
 
     fn update_meters(&mut self) {
-        let raw = self.meters.levels();
+        let raw = self.meters.levels(&self.snap.mixer.state.app_routes);
         let mut vols = [0.0f32; 5];
         for (i, v) in vols.iter_mut().take(4).enumerate() {
             *v = self.channel_volume(i) as f32 / 100.0;
@@ -3157,7 +3142,6 @@ impl Gui {
     }
 
     fn sonar_mixer(&mut self, ui: &mut egui::Ui) {
-        #[cfg(target_os = "linux")]
         ui.ctx().request_repaint_after(Duration::from_millis(33));
         let total_w = ui.available_width();
         let available_h = ui.available_height().max(320.0);
@@ -3411,7 +3395,11 @@ impl Gui {
                         ui.allocate_ui_with_layout(
                             egui::vec2(inner_w, 32.0),
                             egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| self.preset_combo(ui, channel, (inner_w - 8.0).max(40.0)),
+                            |ui| {
+                                ui.add_enabled_ui(mixer::HAS_EFFECTS, |ui| {
+                                    self.preset_combo(ui, channel, (inner_w - 8.0).max(40.0))
+                                })
+                            },
                         );
                         ui.add_space(6.0);
                         self.strip_device_row(ui, Some(channel), inner_w, volume);
@@ -3736,7 +3724,9 @@ impl Gui {
                             |ui| {
                                 ui.set_min_width(combo_w);
                                 ui.set_max_width(combo_w);
-                                self.channel_device_combo(ui, name, combo_w);
+                                ui.add_enabled_ui(mixer::HAS_EFFECTS, |ui| {
+                                    self.channel_device_combo(ui, name, combo_w)
+                                });
                             },
                         );
                     }
@@ -4868,6 +4858,10 @@ impl Gui {
                 header_color,
             );
         });
+        if !mixer::HAS_EFFECTS {
+            ui.label(RichText::new(mixer::NO_EFFECTS).size(12.0).color(WARN));
+            ui.add_space(6.0);
+        }
         ui.label(
             RichText::new(
                 "Pick a channel, choose a preset, tweak the sound, then Save as custom, or click + Create new to start from Flat. Built-in profiles are read-only until saved as custom; Spatial Audio stays with the channel.",
@@ -6249,7 +6243,6 @@ impl Gui {
     }
 
     fn settings_desktop_content(&mut self, ui: &mut egui::Ui) {
-        #[cfg(target_os = "linux")]
         {
             card(ui, |ui| {
                 card_header(ui, "SYSTEM TRAY", |_ui| {});
@@ -6291,34 +6284,12 @@ impl Gui {
             });
             ui.add_space(12.0);
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            card(ui, |ui| {
-                card_header(ui, "SYSTEM TRAY", |_ui| {});
-                ui.add_space(10.0);
-                let mut tray_enabled = false;
-                ui.add_enabled_ui(false, |ui| {
-                    ui.checkbox(&mut tray_enabled, "Show system tray icon");
-                });
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("System tray integration is only available on Linux.")
-                        .size(11.5)
-                        .color(TEXT_MUTED),
-                );
-            });
-            ui.add_space(12.0);
-        }
         {
             card(ui, |ui| {
                 card_header(ui, "AUTOSTART", |_ui| {});
                 ui.add_space(10.0);
                 let mut autostart = self.desktop_cfg.autostart_enabled;
-                let label = if cfg!(target_os = "linux") {
-                    "Start ColdSteel at login (minimized to tray)"
-                } else {
-                    "Start ColdSteel at login"
-                };
+                let label = "Start ColdSteel at login (minimized to tray)";
                 if ui.checkbox(&mut autostart, label).changed() {
                     match crate::desktop::set_autostart(autostart) {
                         Ok(()) => {
@@ -6729,7 +6700,7 @@ impl Gui {
             #[cfg(not(target_os = "linux"))]
             {
                 ui.label(
-                    RichText::new("PipeWire audio mixing is only available on Linux.")
+                    RichText::new("The mixer runs while ColdSteel is open, including in the tray.")
                         .size(12.0)
                         .color(TEXT_MUTED),
                 );

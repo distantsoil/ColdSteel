@@ -18,9 +18,11 @@ pub mod transport;
 pub mod update;
 pub mod web;
 
-#[cfg(target_os = "linux")]
+#[cfg_attr(target_os = "linux", path = "tray_linux.rs")]
+#[cfg_attr(not(target_os = "linux"), path = "tray_native.rs")]
 pub mod tray;
 
+#[cfg_attr(not(target_os = "linux"), path = "meters_native.rs")]
 pub mod meters;
 
 pub mod gui;

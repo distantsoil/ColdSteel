@@ -12,7 +12,6 @@ use crate::replay;
 /// Hide the main window to tray. Uses a KWin script on KDE (Wayland ignores
 /// `ViewportCommand::Visible(false)`/`Minimized`), otherwise viewport commands.
 pub fn hide_main_window(ctx: &egui::Context) {
-    #[cfg(target_os = "linux")]
     if kde::available() {
         kde::hide(ctx, false);
         return;
@@ -23,7 +22,6 @@ pub fn hide_main_window(ctx: &egui::Context) {
 
 /// Initial `--tray` hide: retry while KWin registers the new window.
 pub fn hide_main_window_startup(ctx: &egui::Context) {
-    #[cfg(target_os = "linux")]
     if kde::available() {
         kde::hide(ctx, true);
         return;
@@ -34,7 +32,6 @@ pub fn hide_main_window_startup(ctx: &egui::Context) {
 
 /// Restore the main window from tray and focus it.
 pub fn show_main_window(ctx: &egui::Context) {
-    #[cfg(target_os = "linux")]
     if kde::available() {
         kde::show(ctx);
         return;
@@ -44,7 +41,6 @@ pub fn show_main_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(ViewportCommand::Focus);
 }
 
-#[cfg(target_os = "linux")]
 mod kde {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;

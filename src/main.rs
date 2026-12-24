@@ -17,11 +17,13 @@ use coldsteel::web;
 #[command(
     name = "coldsteel",
     version,
-    about = "Control and PipeWire mixer for SteelSeries Arctis headsets"
+    about = "Control and mixer for SteelSeries Arctis headsets",
+    // Double-clicking the app on Windows or macOS passes no arguments.
+    arg_required_else_help = cfg!(target_os = "linux")
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -83,7 +85,7 @@ enum Command {
     },
     /// Open the native desktop window
     Gui {
-        /// Start hidden in the system tray (Linux)
+        /// Start hidden in the system tray
         #[arg(long)]
         tray: bool,
     },
@@ -651,7 +653,7 @@ fn run_profile(command: ProfileCommand) -> Result<(), String> {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
-    match cli.command {
+    match cli.command.unwrap_or(Command::Gui { tray: false }) {
         Command::Status { json } => {
             let mut app = App::new();
             let snapshot = app.device_snapshot();
@@ -884,6 +886,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     "off" | "false" | "0" => false,
                     _ => return Err("spatial enabled must be on or off".into()),
                 };
+                if !mixer::HAS_EFFECTS {
+                    eprintln!("coldsteel: saved, but not audible here: {}", mixer::NO_EFFECTS);
+                }
                 let app = App::new();
                 let state = app
                     .set_channel_spatial(&channel, on, distance, immersion)
@@ -898,6 +903,9 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             MixCommand::MicNoise { enabled } => {
                 let on = bool_state(&enabled)?;
+                if !mixer::HAS_EFFECTS {
+                    eprintln!("coldsteel: saved, but not audible here: {}", mixer::NO_EFFECTS);
+                }
                 let app = App::new();
                 app.set_mic_noise_suppression(on)
                     .map_err(|e| e.to_string())?;
@@ -959,6 +967,9 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             PresetCommand::Apply { channel, name } => {
                 check_preset_channel(&channel)?;
+                if !mixer::HAS_EFFECTS {
+                    eprintln!("coldsteel: saved, but not audible here: {}", mixer::NO_EFFECTS);
+                }
                 let app = App::new();
                 let _ = app
                     .set_channel_preset(&channel, &name)
