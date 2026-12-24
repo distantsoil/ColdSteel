@@ -141,36 +141,38 @@ pub fn is_builtin_preset(channel: &str, name: &str) -> bool {
             .any(|builtin| builtin.eq_ignore_ascii_case(name))
 }
 
+impl PresetLibrary {
+    pub fn has_user_preset(&self, channel: &str, name: &str) -> bool {
+        !is_builtin_preset(channel, name)
+            && self.channel(channel).is_some_and(|map| map.contains_key(name.trim()))
+    }
+
+    /// Built-in presets first, then the user's own.
+    pub fn preset_names(&self, channel: &str) -> Vec<String> {
+        if !SONAR_CHANNELS.contains(&channel) {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = sonar::preset_names(channel)
+            .into_iter()
+            .map(String::from)
+            .collect();
+        if let Some(map) = self.channel(channel) {
+            for name in map.keys() {
+                if !names.iter().any(|n| n == name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        names
+    }
+}
+
 pub fn is_user_preset(lib_path: &Path, channel: &str, name: &str) -> bool {
-    if !SONAR_CHANNELS.contains(&channel) || is_builtin_preset(channel, name) {
-        return false;
-    }
-    let name = name.trim();
-    if name.is_empty() {
-        return false;
-    }
-    load(lib_path)
-        .channel(channel)
-        .map_or(false, |map| map.contains_key(name))
+    load(lib_path).has_user_preset(channel, name)
 }
 
 pub fn preset_names(channel: &str, lib_path: &Path) -> Vec<String> {
-    if !SONAR_CHANNELS.contains(&channel) {
-        return Vec::new();
-    }
-    let lib = load(lib_path);
-    let mut names: Vec<String> = sonar::preset_names(channel)
-        .into_iter()
-        .map(String::from)
-        .collect();
-    if let Some(map) = lib.channel(channel) {
-        for name in map.keys() {
-            if !names.iter().any(|n| n == name) {
-                names.push(name.clone());
-            }
-        }
-    }
-    names
+    load(lib_path).preset_names(channel)
 }
 
 pub fn lookup(channel: &str, name: &str, lib_path: &Path) -> Option<ChannelFx> {
