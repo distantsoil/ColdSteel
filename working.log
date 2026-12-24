@@ -39,3 +39,14 @@ ColdSteel working log. Append only; newest entry last.
   the same port has to retry the bind.
 - Touch sliders: refreshes skip the held slider (touch may not focus it), and a
   swipe that turns into a scroll (pointercancel) restores the old value.
+
+2026-12-24  Web panel for paired phones and tablets
+- src/web_access.rs: single-use 6-digit code (5 min, 5 tries) gives a device a
+  random token in an HttpOnly cookie; web-devices.json keeps only its hash.
+  Tokens last until removed (cookie renewed on each open, 400-day browser max).
+- Loopback still needs no pairing. Others need a private IPv4 address, an IP or
+  .local Host header (blocks DNS rebinding), and a token.
+- tiny_http waits for the rest of a body before answering, so network requests
+  run on their own threads. On Windows its drop cannot wake a 0.0.0.0 listener;
+  WebPanel connects to loopback itself.
+- To test LAN access in a container: `unshare -n` with a 192.168 address on lo.

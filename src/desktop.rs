@@ -21,6 +21,8 @@ pub struct DesktopConfig {
     pub gamesense_port: u16,
     pub web_panel_enabled: bool,
     pub web_panel_port: u16,
+    /// Let paired devices on the local network use the web panel.
+    pub web_panel_lan: bool,
     pub chatmix_reporting: bool,
     pub sonar_icon: bool,
 }
@@ -34,6 +36,7 @@ impl Default for DesktopConfig {
             gamesense_port: 27301,
             web_panel_enabled: false,
             web_panel_port: 8787,
+            web_panel_lan: false,
             chatmix_reporting: true,
             sonar_icon: true,
         }

@@ -363,6 +363,7 @@ async function api(path, body) {
     body: JSON.stringify(body),
   };
   const res = await fetch(path, options);
+  if (res.status === 401) location.reload(); // this device was removed; show the pairing page
   let data = {};
   try { data = await res.json(); } catch (e) {}
   if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));

@@ -18,6 +18,7 @@ use crate::protocol::{
 use crate::replay::{self, ReplayStatus};
 use crate::sonar::{self, ChannelFx, EqFilter, FilterType};
 use crate::update::{self, ReleaseInfo};
+use crate::web_access::Access;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -366,6 +367,7 @@ struct Gui {
     gamesense_port_text: String,
     web_panel: Option<crate::web::WebPanel>,
     web_panel_error: Option<String>,
+    web_access: Option<Arc<Access>>,
     web_panel_port_text: String,
     detected_devices: Vec<crate::devices::SteelSeriesDevice>,
     last_device_scan: Instant,
@@ -551,6 +553,7 @@ impl Gui {
             gamesense_port_text,
             web_panel: None,
             web_panel_error: None,
+            web_access: None,
             web_panel_port_text,
             detected_devices: Vec::new(),
             last_device_scan: Instant::now(),
@@ -5593,11 +5596,94 @@ impl Gui {
         // Stop the old server first so the same port can be reused.
         self.web_panel = None;
         self.web_panel_error = None;
+        if self.web_access.is_none() {
+            match Access::open(crate::config::config_dir().join("web-devices.json")) {
+                Ok(access) => self.web_access = Some(Arc::new(access)),
+                Err(e) => {
+                    self.web_panel_error = Some(e);
+                    return;
+                }
+            }
+        }
         if self.desktop_cfg.web_panel_enabled {
-            match crate::web::WebPanel::spawn(self.desktop_cfg.web_panel_port) {
+            let access = self.web_access.clone().filter(|_| self.desktop_cfg.web_panel_lan);
+            match crate::web::WebPanel::spawn(self.desktop_cfg.web_panel_port, access) {
                 Ok(panel) => self.web_panel = Some(panel),
                 Err(e) => self.web_panel_error = Some(e),
             }
+        }
+    }
+
+    /// Pairing and the list of paired devices.
+    fn web_devices(&mut self, ui: &mut egui::Ui) {
+        let Some(access) = self.web_access.clone() else {
+            return;
+        };
+        let muted = |text: String| RichText::new(text).size(11.5).color(TEXT_MUTED);
+        if self.web_panel.is_some() && self.desktop_cfg.web_panel_lan {
+            let port = self.desktop_cfg.web_panel_port;
+            ui.add_space(8.0);
+            ui.label(muted(match crate::web::lan_address() {
+                Some(ip) => format!("On your phone or tablet, open http://{ip}:{port}/"),
+                None => "This computer has no local network address right now.".into(),
+            }));
+            ui.add_space(8.0);
+            if let Some((code, left)) = access.pairing() {
+                ui.label(
+                    RichText::new(format!("{} {}", &code[..3], &code[3..]))
+                        .monospace()
+                        .size(30.0)
+                        .color(TEXT_PRIMARY),
+                );
+                let left = left.as_secs();
+                ui.label(muted(format!(
+                    "Pairs one device. Expires in {}:{:02}.",
+                    left / 60,
+                    left % 60
+                )));
+                ui.add_space(6.0);
+                if button_sized(ui, "Cancel", BtnKind::Secondary, 80.0, 28.0).clicked() {
+                    access.cancel_pairing();
+                }
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+            } else if button_sized(ui, "Pair a device", BtnKind::Primary, 120.0, 28.0).clicked() {
+                if let Err(e) = access.start_pairing() {
+                    self.message = e;
+                }
+            }
+        }
+        let devices = access.devices();
+        if devices.is_empty() {
+            return;
+        }
+        ui.add_space(12.0);
+        ui.label(RichText::new("Paired devices").size(12.0).strong().color(TEXT_PRIMARY));
+        let mut remove = None;
+        for device in &devices {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&device.name).size(13.0).color(TEXT_PRIMARY));
+                    ui.label(muted(format!("Last opened {}", time_ago(device.seen_ms))));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if button_sized(ui, "Remove", BtnKind::Danger, 80.0, 28.0).clicked() {
+                        remove = Some((Some(device.id.as_str()), format!("Removed {}", device.name)));
+                    }
+                });
+            });
+        }
+        if devices.len() > 1 {
+            ui.add_space(8.0);
+            if button_sized(ui, "Remove all devices", BtnKind::Danger, 150.0, 28.0).clicked() {
+                remove = Some((None, "Removed all paired devices".into()));
+            }
+        }
+        if let Some((id, done)) = remove {
+            self.message = match access.remove(id) {
+                Ok(()) => done,
+                Err(e) => format!("Removed until ColdSteel restarts; could not save: {e}"),
+            };
         }
     }
 
@@ -5613,6 +5699,16 @@ impl Gui {
             ui.add_space(10.0);
             let mut changed = ui
                 .checkbox(&mut self.desktop_cfg.web_panel_enabled, "Enable the web panel")
+                .changed();
+            ui.add_space(4.0);
+            changed |= ui
+                .add_enabled(
+                    self.desktop_cfg.web_panel_enabled,
+                    egui::Checkbox::new(
+                        &mut self.desktop_cfg.web_panel_lan,
+                        "Allow paired phones and tablets on this network",
+                    ),
+                )
                 .changed();
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -5652,11 +5748,14 @@ impl Gui {
                 ),
             };
             ui.label(RichText::new(text).size(11.5).color(color));
-            ui.add_space(6.0);
+            self.web_devices(ui);
+            ui.add_space(8.0);
             ui.label(
-                RichText::new(
-                    "Runs while ColdSteel is open, including in the tray. Only this computer can open it; other devices on your network cannot.",
-                )
+                RichText::new(if self.desktop_cfg.web_panel_lan {
+                    "Runs while ColdSteel is open, including in the tray. Paired devices stay paired until you remove them. The connection is not encrypted, so use this only on a network you trust. If a device cannot connect, allow ColdSteel through this computer's firewall."
+                } else {
+                    "Runs while ColdSteel is open, including in the tray. Only this computer can open it."
+                })
                 .size(11.5)
                 .color(TEXT_MUTED),
             );
@@ -7463,6 +7562,17 @@ fn engine_slider_row(
         response
     })
     .inner
+}
+
+fn time_ago(then_ms: u64) -> String {
+    let minutes = mixer::now_ms().saturating_sub(then_ms) / 60_000;
+    match minutes {
+        0 => "just now".into(),
+        1..=59 => format!("{minutes} min ago"),
+        60..=1439 => format!("{} h ago", minutes / 60),
+        1440..=2879 => "1 day ago".into(),
+        _ => format!("{} days ago", minutes / 1440),
+    }
 }
 
 /// Whole-number headset slider; sets `editing` while dragged and returns true on release.

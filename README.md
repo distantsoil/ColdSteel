@@ -109,8 +109,15 @@ for screen-capture permission.
 The web panel puts the headset, mixer and setup controls in a browser, with
 large controls for touchscreens. It is off by default. Turn it on in
 **Settings > Desktop > Web panel**, or run `coldsteel serve --open` without the
-desktop app. It has no login, so it only accepts connections from the same
-computer.
+desktop app. By default only the same computer can open it.
+
+To use it from a phone or tablet, also turn on **Allow paired phones and
+tablets on this network**, choose **Pair a device**, then open the address shown
+and enter the code. Each code pairs one device and expires after 5 minutes.
+Devices stay paired until you remove them, one at a time or all at once, in the
+same place. The connection is plain HTTP, so use this only on a network you
+trust, and allow ColdSteel through the computer's firewall if a device cannot
+connect. `coldsteel serve` never accepts other devices.
 
 ## Install on Linux
 

@@ -18,6 +18,7 @@ pub mod stop;
 pub mod transport;
 pub mod update;
 pub mod web;
+pub mod web_access;
 
 #[cfg_attr(target_os = "linux", path = "tray_linux.rs")]
 #[cfg_attr(not(target_os = "linux"), path = "tray_native.rs")]
