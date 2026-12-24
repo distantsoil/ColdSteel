@@ -6,6 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/distantsoil/ColdSteel/releases/latest/download/coldsteel-windows-x86_64-setup.exe"><img src="assets/buttons/download-windows.svg" alt="Download the signed ColdSteel installer for Windows" height="56"></a>
+  <a href="#install-on-linux"><img src="assets/buttons/install-linux.svg" alt="Install ColdSteel on CachyOS, Arch and other Linux systems" height="56"></a>
 </p>
 
 <p align="center">

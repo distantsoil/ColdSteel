@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="280" height="64" viewBox="0 0 280 64" role="img" aria-label="Install on Linux: CachyOS, Arch, Debian and Ubuntu">
+  <rect width="280" height="64" rx="6" fill="#007a68"/>
+  <rect x=".5" y=".5" width="279" height="63" rx="5.5" fill="none" stroke="#fff" stroke-opacity=".18"/>
+  <g fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="19.3" y="19.3" width="29.4" height="25.4" rx="4"/>
+    <path d="m26 27 5.5 5-5.5 5M35 38h7"/>
+  </g>
+  <g fill="#fff" font-family="'Segoe UI Variable','Segoe UI',system-ui,-apple-system,Helvetica,Arial,sans-serif">
+    <text x="64" y="30" font-size="18" font-weight="600" textLength="136" lengthAdjust="spacingAndGlyphs">Install on Linux</text>
+    <text x="64" y="48" font-size="12.5" fill-opacity=".92" textLength="184" lengthAdjust="spacingAndGlyphs">CachyOS, Arch, Debian, Ubuntu</text>
+  </g>
+</svg>
