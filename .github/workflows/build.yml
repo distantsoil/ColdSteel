@@ -1,0 +1,164 @@
+# Tests, release binaries and Windows/macOS packages, shared by ci.yml and release.yml.
+name: build
+
+on:
+  workflow_call:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux GUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev
+      - name: Test
+        run: cargo test --locked
+      - name: Check all targets
+        run: cargo check --locked --all-targets
+
+  platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Native builds on matching runners. Artifact names must match
+          # update::asset_name(): coldsteel-<os>-<arch>[.exe].
+          - runner: ubuntu-22.04
+            asset: coldsteel-linux-x86_64
+            binary: coldsteel
+          - runner: ubuntu-24.04-arm
+            asset: coldsteel-linux-aarch64
+            binary: coldsteel
+          - runner: windows-latest
+            asset: coldsteel-windows-x86_64.exe
+            binary: coldsteel.exe
+          - runner: macos-15-intel
+            asset: coldsteel-macos-x86_64
+            binary: coldsteel
+          - runner: macos-15
+            asset: coldsteel-macos-aarch64
+            binary: coldsteel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux GUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev
+      - name: Build
+        run: cargo build --release --locked --bin coldsteel
+      - name: Stage
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/release/${{ matrix.binary }}" "dist/${{ matrix.asset }}"
+          chmod +x "dist/${{ matrix.asset }}"
+          version=$(sed -n 's/^version = "\(.*\)".*/\1/p' Cargo.toml | head -n1)
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      # Inno Setup is preinstalled on windows-latest; choco covers its removal.
+      - name: Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --yes --no-progress }
+          & $iscc "/DAppVersion=$env:VERSION" packaging\windows\coldsteel.iss
+      - name: Smoke-test Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          function Check($ok, $what) { if (-not $ok) { throw "failed: $what" }; "ok: $what" }
+          function Install {
+            $setup = Start-Process dist\coldsteel-windows-x86_64-setup.exe -Wait -PassThru `
+              -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+            Check ($setup.ExitCode -eq 0) 'installer exit code'
+          }
+          $dir = "$env:LOCALAPPDATA\Programs\ColdSteel"
+          $exe = "$dir\coldsteel.exe"
+          $menu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\ColdSteel.lnk"
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          $settings = "$env:APPDATA\coldsteel\smoke-test.json"
+
+          Install
+          Check (Test-Path $menu) 'Start menu shortcut'
+          Check ((Get-Item $exe).VersionInfo.ProductVersion -eq $env:VERSION) 'embedded version info'
+          $out = & $exe --version | Out-String
+          Check ($LASTEXITCODE -eq 0 -and $out.Contains($env:VERSION)) "--version: $out"
+          $out = & $exe devices | Out-String
+          Check ($LASTEXITCODE -eq 0) "devices: $out"
+
+          # Reinstall and uninstall while the app runs, if it can open on this machine.
+          Start-Process $exe -ArgumentList 'gui', '--tray'
+          Start-Sleep 5
+          "running before reinstall: $(@(Get-Process coldsteel -ErrorAction Ignore).Count)"
+          Install
+          Check (-not (Get-Process coldsteel -ErrorAction Ignore)) 'installer closed the app'
+
+          New-Item -Force $settings | Out-Null
+          if (-not (Test-Path $run)) { New-Item -Force $run | Out-Null }
+          Set-ItemProperty $run ColdSteel 'smoke test'
+          Start-Process $exe -ArgumentList 'gui', '--tray'
+          Start-Sleep 5
+          Start-Process "$dir\unins000.exe" -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          # The uninstaller finishes in a second process.
+          for ($i = 0; $i -lt 30 -and (Test-Path $dir); $i++) { Start-Sleep 1 }
+          Check (-not (Test-Path $dir)) 'install folder removed'
+          Check (-not (Test-Path $menu)) 'Start menu shortcut removed'
+          Check ($null -eq (Get-ItemProperty $run).ColdSteel) 'autostart entry removed'
+          Check (Test-Path $settings) 'user settings kept'
+
+      - name: macOS app and DMG
+        if: runner.os == 'macOS'
+        run: |
+          packaging/macos/bundle.sh target/release/coldsteel "$VERSION" target/bundle
+          mv target/bundle/ColdSteel.dmg "dist/${{ matrix.asset }}.dmg"
+      - name: Smoke-test macOS DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mnt=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "dist/${{ matrix.asset }}.dmg"
+          trap 'hdiutil detach -force "$mnt"' EXIT
+          app=$mnt/ColdSteel.app
+          test -L "$mnt/Applications"
+          test -s "$app/Contents/Resources/coldsteel.icns"
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --verify --strict --verbose=2 "$app"
+          out=$("$app/Contents/MacOS/coldsteel" --version)
+          echo "$out"
+          [[ "$out" == *"$VERSION"* ]]
+          "$app/Contents/MacOS/coldsteel" devices
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist
+          if-no-files-found: error
+          retention-days: 7

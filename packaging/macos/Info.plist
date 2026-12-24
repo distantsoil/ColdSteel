@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIdentifier</key><string>com.coldsteel.app</string>
+  <key>CFBundleName</key><string>ColdSteel</string>
+  <key>CFBundleExecutable</key><string>coldsteel</string>
+  <key>CFBundleIconFile</key><string>coldsteel</string>
+  <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+  <key>CFBundleVersion</key><string>@VERSION@</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>ColdSteel processes the audio of other apps to give each one its own volume and channel. Nothing is recorded.</string>
+</dict>
+</plist>
