@@ -341,17 +341,6 @@ pub fn preset_fx(channel: &str, name: &str) -> Option<ChannelFx> {
         .map(|(_, preset)| preset.to_fx())
 }
 
-pub fn channel_purpose(channel: &str) -> &'static str {
-    match channel {
-        "game" => "Game presets are tuned per title: footsteps, gunfire, and positional cues.",
-        "chat" => "Chat presets shape incoming voices from Discord, Teams, and in-game comms.",
-        "media" => "Media presets are for movies, streams, and video: dialog vs immersion.",
-        "aux" => "Aux presets are for music and everything else that is not Game, Chat, or Media.",
-        "mic" => "Mic presets shape your outgoing voice: nasal cut, broadcast, walkie-talkie.",
-        _ => "",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

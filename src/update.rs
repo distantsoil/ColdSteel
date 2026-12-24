@@ -14,6 +14,8 @@ use std::process::Command;
 use minisign_verify::{PublicKey, Signature};
 use serde_json::Value;
 
+use crate::fsutil::home_dir;
+
 pub const REPO: &str = "distantsoil/ColdSteel";
 const USER_AGENT: &str = "coldsteel-updater";
 const MINISIGN_PUBLIC_KEY: &str = include_str!("../packaging/coldsteel-minisign.pub");
@@ -294,21 +296,6 @@ fn compare_versions(a: &(Vec<u64>, Option<Vec<PreId>>), b: &(Vec<u64>, Option<Ve
     }
 }
 
-fn home_dir() -> Result<PathBuf, String> {
-    #[cfg(windows)]
-    let key = env::var("USERPROFILE")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| env::var("HOME").ok().filter(|s| !s.is_empty()))
-        .ok_or_else(|| "USERPROFILE/HOME is not set".to_string())?;
-    #[cfg(not(windows))]
-    let key = env::var("HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "HOME is not set".to_string())?;
-    Ok(PathBuf::from(key))
-}
-
 fn cache_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
     let base = env::var("LOCALAPPDATA")
@@ -330,7 +317,7 @@ fn cache_dir() -> Result<PathBuf, String> {
 
 fn install_path() -> Result<PathBuf, String> {
     let current = env::current_exe().map_err(|e| format!("current exe: {e}"))?;
-    let home = home_dir()?;
+    let home = home_dir().ok_or("home directory is not set")?;
     let writable = dir_writable(current.parent().unwrap_or(Path::new(".")));
     install_dest(&current, writable, Path::new(&home))
 }

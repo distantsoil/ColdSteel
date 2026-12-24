@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::config_dir;
+use crate::fsutil::{back_up_corrupt, read_for_update, write_atomic};
 use crate::sonar::{self, ChannelFx, SONAR_CHANNELS};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -79,34 +80,24 @@ pub fn load(path: &Path) -> PresetLibrary {
     lib
 }
 
+/// Like `load`, for a library that will be saved again: an unreadable file is an
+/// error and a corrupt one is backed up, so neither is silently lost.
+fn load_for_edit(path: &Path) -> Result<PresetLibrary, String> {
+    let bytes = read_for_update(path)?.unwrap_or_default();
+    let mut lib = serde_json::from_slice::<PresetLibrary>(&bytes).unwrap_or_else(|_| {
+        back_up_corrupt(path, &bytes);
+        PresetLibrary::default()
+    });
+    lib.normalize();
+    Ok(lib)
+}
+
 pub fn save(path: &Path, lib: &PresetLibrary) -> Result<(), String> {
     let mut normalized = lib.clone();
     normalized.normalize();
     let body = serde_json::to_vec_pretty(&normalized)
         .map_err(|e| format!("encode presets: {e}"))?;
     write_atomic(path, &body)
-}
-
-fn write_atomic(path: &Path, body: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "presets.json".into());
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if let Err(first) = fs::rename(&tmp, path) {
-        // Windows cannot replace an existing destination with rename; retry.
-        if fs::remove_file(path).is_ok() {
-            fs::rename(&tmp, path).map_err(|e| format!("write {}: {e}", path.display()))?;
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("write {}: {first}", path.display()));
-        }
-    }
-    Ok(())
 }
 
 pub fn validate_name(channel: &str, name: &str) -> Result<String, String> {
@@ -211,7 +202,7 @@ pub fn save_preset(
     overwrite: bool,
 ) -> Result<String, String> {
     let name = validate_name(channel, name)?;
-    let mut lib = load(lib_path);
+    let mut lib = load_for_edit(lib_path)?;
     let map = lib
         .channel_mut(channel)
         .ok_or_else(|| format!("unknown channel: {channel}"))?;
@@ -237,7 +228,7 @@ pub fn delete_preset(lib_path: &Path, channel: &str, name: &str) -> Result<(), S
     if name == "Flat" || name == "Custom" || sonar::preset_fx(channel, name).is_some() {
         return Err(format!("cannot delete built-in preset: {name}"));
     }
-    let mut lib = load(lib_path);
+    let mut lib = load_for_edit(lib_path)?;
     let removed = lib
         .channel_mut(channel)
         .map(|map| map.remove(name).is_some())
@@ -265,7 +256,7 @@ pub fn rename_preset(
     if is_builtin_preset(channel, old) {
         return Err(format!("cannot rename built-in preset: {old}"));
     }
-    let mut lib = load(lib_path);
+    let mut lib = load_for_edit(lib_path)?;
     let map = lib
         .channel_mut(channel)
         .ok_or_else(|| format!("unknown channel: {channel}"))?;
@@ -288,15 +279,14 @@ pub fn rename_preset(
 }
 
 pub fn export_library(lib_path: &Path, dest: &Path) -> Result<(), String> {
-    let lib = load(lib_path);
-    save(dest, &lib)
+    save(dest, &load_for_edit(lib_path)?)
 }
 
 pub fn import_library(lib_path: &Path, src: &Path, overwrite: bool) -> Result<usize, String> {
     let bytes = fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
     let incoming: PresetLibrary = serde_json::from_slice(&bytes)
         .map_err(|e| format!("invalid preset library {}: {e}", src.display()))?;
-    let mut lib = load(lib_path);
+    let mut lib = load_for_edit(lib_path)?;
     let mut staged: Vec<(&'static str, String, ChannelFx)> = Vec::new();
     for &channel in &SONAR_CHANNELS {
         let Some(map) = incoming.channel(channel) else {
@@ -326,38 +316,7 @@ pub fn import_library(lib_path: &Path, src: &Path, overwrite: bool) -> Result<us
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "coldsteel-presets-{}-{}-{}",
-                std::process::id(),
-                name,
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl std::ops::Deref for TempDir {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::fsutil::TempDir;
 
     fn temp_dir(name: &str) -> TempDir {
         TempDir::new(name)
@@ -398,7 +357,9 @@ mod tests {
         assert!(validate_name("game", "   ").is_err());
         assert!(validate_name("game", "Flat").is_err());
         assert!(validate_name("game", "Custom").is_err());
+        assert!(validate_name("game", "custom").is_err());
         assert!(validate_name("game", "FPS Footsteps").is_err());
+        assert!(validate_name("game", "FPS FOOTSTEPS").is_err());
         assert!(validate_name("game", "bad\nname").is_err());
         assert!(validate_name("game", &"x".repeat(49)).is_err());
         assert_eq!(validate_name("game", "  Good Name  ").unwrap(), "Good Name");
@@ -486,6 +447,28 @@ mod tests {
         fs::write(&path, b"{not json").unwrap();
         assert_eq!(load(&path), PresetLibrary::default());
         assert_eq!(load(&dir.join("missing.json")), PresetLibrary::default());
+    }
+
+    #[test]
+    fn editing_never_wipes_an_unreadable_or_corrupt_library() {
+        let dir = temp_dir("edit-corrupt");
+        let path = dir.join("presets.json");
+        fs::write(&path, b"{not json").unwrap();
+        save_preset(&path, "game", "New", &sample_fx(1.0), false).unwrap();
+        assert_eq!(fs::read(dir.join("presets.json.corrupt.bak")).unwrap(), b"{not json");
+
+        let unreadable = dir.join("unreadable.json");
+        fs::create_dir(&unreadable).unwrap();
+        let err = save_preset(&unreadable, "game", "New", &sample_fx(1.0), false).unwrap_err();
+        assert!(err.starts_with("read "), "{err}");
+    }
+
+    #[test]
+    fn import_rejects_invalid_json() {
+        let dir = temp_dir("import-json");
+        let src = dir.join("bad.json");
+        fs::write(&src, b"{not json").unwrap();
+        assert!(import_library(&dir.join("presets.json"), &src, false).is_err());
     }
 
     #[test]

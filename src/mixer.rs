@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,6 +18,10 @@ use crate::config::{
     CHANNELS,
 };
 use crate::device::{ArctisNovaPro, DeviceReadings};
+#[cfg(target_os = "linux")]
+use crate::fsutil::find_in_path;
+pub use crate::fsutil::now_ms;
+use crate::fsutil::{open_lock_file, write_atomic};
 #[cfg(target_os = "linux")]
 use crate::native::{move_stream, pactl_json, run_ok, sink_index_map};
 pub use crate::native::{
@@ -874,35 +878,10 @@ fn source_present(name: &str) -> bool {
 #[cfg(target_os = "linux")]
 fn require_commands() -> Result<(), String> {
     for cmd in ["pipewire", "pactl", "wpctl", "pw-dump", "pw-cli"] {
-        let found = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .map(|dir| dir.join(cmd))
-            .any(|path| path.is_file());
-        if !found {
+        if find_in_path(cmd).is_none() {
             return Err(format!(
                 "required command not found: {cmd} (install PipeWire + pipewire-pulse + wireplumber)"
             ));
-        }
-    }
-    Ok(())
-}
-
-pub fn write_pipewire_config(spec: &GraphSpec, path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let body = render_graph(spec)?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "pipewire.conf".into());
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if let Err(first) = fs::rename(&tmp, path) {
-        if fs::remove_file(path).is_ok() {
-            fs::rename(&tmp, path).map_err(|e| format!("write {}: {e}", path.display()))?;
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("write {}: {first}", path.display()));
         }
     }
     Ok(())
@@ -1198,13 +1177,6 @@ pub fn device_cache_path() -> PathBuf {
     config_dir().join("device-cache.json")
 }
 
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 pub fn read_device_cache(path: &Path) -> Option<DeviceCache> {
     let bytes = fs::read(path).ok()?;
     let mut cache: DeviceCache = serde_json::from_slice(&bytes).ok()?;
@@ -1239,25 +1211,7 @@ pub fn read_device_cache(path: &Path) -> Option<DeviceCache> {
 }
 
 pub fn write_device_cache(path: &Path, cache: &DeviceCache) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let body = serde_json::to_vec(cache).map_err(|e| e.to_string())?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "device-cache.json".into());
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if let Err(first) = fs::rename(&tmp, path) {
-        if fs::remove_file(path).is_ok() {
-            fs::rename(&tmp, path).map_err(|e| format!("write {}: {e}", path.display()))?;
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("write {}: {first}", path.display()));
-        }
-    }
-    Ok(())
+    write_atomic(path, &serde_json::to_vec(cache).map_err(|e| e.to_string())?)
 }
 
 pub fn remove_device_cache(path: &Path) {
@@ -1282,17 +1236,7 @@ pub fn daemon_running() -> bool {
 }
 
 fn open_daemon_lock() -> Result<fs::File, String> {
-    let path = config_dir().join("mixer.lock");
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .map_err(|e| format!("open {}: {e}", path.display()))
+    open_lock_file(&config_dir().join("mixer.lock"))
 }
 
 /// True when the process that published the cache still owns the device.
@@ -1356,7 +1300,7 @@ pub struct MixerDaemon {
     seen_streams: Vec<u32>,
     last_stream_scan: Instant,
     last_setup_scan: Instant,
-    state_meta: Option<(u64, SystemTime)>,
+    state_meta: Option<(u64, std::time::SystemTime)>,
     #[cfg(target_os = "linux")]
     warned_missing_rnnoise: bool,
 }
@@ -1488,81 +1432,9 @@ impl MixerDaemon {
     /// Identity of the audio setup `state` asks for; a change rebuilds it.
     fn desired_key(&self, state: &MixerState) -> Result<String, String> {
         #[cfg(target_os = "linux")]
-        return Ok(Self::graph_fingerprint(&self.desired_graph(state)?));
+        return render_graph(&self.desired_graph(state)?);
         #[cfg(not(target_os = "linux"))]
         return self.desired_target(state);
-    }
-
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn graph_fingerprint(spec: &GraphSpec) -> String {
-        let mut key = String::new();
-        for (i, channel) in CHANNELS.iter().enumerate() {
-            key.push_str(channel);
-            key.push('=');
-            key.push_str(&spec.targets[i]);
-            key.push('|');
-            key.push_str(&spec.fx[i].preset);
-            key.push(':');
-            key.push_str(&format!(
-                "{:.2}/{:.2}/{:.2}",
-                spec.fx[i].bass, spec.fx[i].voice, spec.fx[i].treble
-            ));
-            for filter in &spec.fx[i].filters {
-                key.push_str(&format!(
-                    ";{}:{:.2}:{:.3}:{:.2}:{}",
-                    filter.enabled as u8,
-                    filter.freq,
-                    filter.q,
-                    filter.gain,
-                    filter.kind.label()
-                ));
-            }
-            key.push_str(if spec.fx[i].spatial { "spatial" } else { "flat" });
-            key.push_str(&format!(
-                ":{:.2}:{:.2}",
-                spec.fx[i].spatial_distance, spec.fx[i].spatial_immersion
-            ));
-            for azimuth in spec.fx[i].spatial_azimuth {
-                key.push_str(&format!(":{azimuth:.1}"));
-            }
-            key.push('\n');
-        }
-        if let Some(sofa) = &spec.sofa_path {
-            key.push_str("sofa=");
-            key.push_str(sofa);
-            key.push('\n');
-        }
-        if let Some(mic) = &spec.mic_source {
-            key.push_str("mic=");
-            key.push_str(mic);
-            key.push_str(if spec.mic_suppression {
-                "|suppress=1:"
-            } else {
-                "|suppress=0:"
-            });
-            key.push_str(if spec.mic_suppression && rnnoise_ladspa_available() {
-                "rnnoise"
-            } else {
-                "eq"
-            });
-            key.push_str(&format!(
-                "|{:.2}/{:.2}/{:.2}|",
-                spec.mic_fx.bass, spec.mic_fx.voice, spec.mic_fx.treble
-            ));
-            key.push_str(&spec.mic_fx.preset);
-            for filter in &spec.mic_fx.filters {
-                key.push_str(&format!(
-                    ";{}:{:.2}:{:.3}:{:.2}:{}",
-                    filter.enabled as u8,
-                    filter.freq,
-                    filter.q,
-                    filter.gain,
-                    filter.kind.label()
-                ));
-            }
-            key.push('\n');
-        }
-        key
     }
 
     #[cfg(target_os = "linux")]
@@ -1589,7 +1461,8 @@ impl MixerDaemon {
             );
         }
         let target = spec.targets[0].clone();
-        write_pipewire_config(&spec, &self.conf_path)?;
+        let config = render_graph(&spec)?;
+        write_atomic(&self.conf_path, config.as_bytes())?;
         self.want_mic = spec.mic_source.is_some();
         self.mic_source = spec.mic_source.clone();
         let mut command = Command::new("pipewire");
@@ -1619,7 +1492,7 @@ impl MixerDaemon {
             self.graph_key = None;
             return Err(e);
         }
-        self.graph_key = Some(Self::graph_fingerprint(&spec));
+        self.graph_key = Some(config);
         self.target = Some(target.clone());
         let current_default = get_default_sink();
         let ours = current_default
@@ -2418,6 +2291,7 @@ pub fn run_mixer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsutil::TempDir;
 
     #[test]
     fn routed_apps_follow_their_channel_fader() {
@@ -2433,43 +2307,6 @@ mod tests {
     use crate::config::{save_mixer_state, Channels, MixerState};
     use crate::sonar::preset_fx;
     use serde_json::json;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "coldsteel-mixer-{}-{}-{}",
-                std::process::id(),
-                name,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl std::ops::Deref for TempDir {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl AsRef<Path> for TempDir {
-        fn as_ref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn temp_dir(name: &str) -> TempDir {
         TempDir::new(name)
@@ -2933,23 +2770,23 @@ mod tests {
         let target = "alsa_output.usb-SteelSeries_Arctis_Nova_Pro_Wireless-00.analog-stereo";
         let mut base = GraphSpec::uniform(target).unwrap();
         base.mic_source = Some("alsa_input.test.mono".into());
-        let base_key = MixerDaemon::graph_fingerprint(&base);
+        let base_key = render_graph(&base).unwrap();
 
         let mut with_bass = base.clone();
         with_bass.mic_fx.bass = 2.0;
-        assert_ne!(MixerDaemon::graph_fingerprint(&with_bass), base_key);
+        assert_ne!(render_graph(&with_bass).unwrap(), base_key);
 
         let mut with_freq = base.clone();
         with_freq.mic_fx.filters[0].freq += 0.01;
-        assert_ne!(MixerDaemon::graph_fingerprint(&with_freq), base_key);
+        assert_ne!(render_graph(&with_freq).unwrap(), base_key);
 
         let mut with_q = base.clone();
         with_q.mic_fx.filters[0].q += 0.001;
-        assert_ne!(MixerDaemon::graph_fingerprint(&with_q), base_key);
+        assert_ne!(render_graph(&with_q).unwrap(), base_key);
 
         let mut with_gain = base.clone();
         with_gain.fx[0].filters[0].gain += 0.01;
-        assert_ne!(MixerDaemon::graph_fingerprint(&with_gain), base_key);
+        assert_ne!(render_graph(&with_gain).unwrap(), base_key);
     }
 
     #[test]
@@ -3034,7 +2871,7 @@ mod tests {
         .unwrap();
         let mut daemon = MixerDaemon::new(Some(state_path.clone()), Some(conf_path), None);
         let baseline = daemon.desired_graph(&daemon.state).unwrap();
-        daemon.graph_key = Some(MixerDaemon::graph_fingerprint(&baseline));
+        daemon.graph_key = Some(render_graph(&baseline).unwrap());
         // External edit that would be hidden if flush_dial advanced last_content.
         update_mixer_state(&state_path, |state| {
             state.channels.media = 25;
@@ -3103,7 +2940,7 @@ mod tests {
         .unwrap();
         let mut daemon = MixerDaemon::new(Some(state_path.clone()), Some(conf_path), None);
         let baseline = daemon.desired_graph(&daemon.state).unwrap();
-        daemon.graph_key = Some(MixerDaemon::graph_fingerprint(&baseline));
+        daemon.graph_key = Some(render_graph(&baseline).unwrap());
         daemon.state.channels.game = 55;
         daemon.poll_state_file();
         assert_eq!(daemon.state.channels.game, 55, "unchanged file must not be re-read");
@@ -3170,7 +3007,7 @@ mod tests {
         };
         write_device_cache(&path, &cache).unwrap();
         assert_eq!(read_device_cache(&path), Some(cache.clone()));
-        let tmp_leftovers: Vec<_> = fs::read_dir(&dir)
+        let tmp_leftovers: Vec<_> = fs::read_dir(&*dir)
             .unwrap()
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())

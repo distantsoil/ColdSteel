@@ -3,6 +3,7 @@ pub mod config;
 pub mod desktop;
 pub mod device;
 pub mod devices;
+mod fsutil;
 pub mod gamesense;
 pub mod mixer;
 pub mod native;

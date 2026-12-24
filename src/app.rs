@@ -229,18 +229,6 @@ impl App {
         }
     }
 
-    /// Current ANC mode if the base station answers; used when saving a profile.
-    pub fn current_noise_control(&mut self) -> Option<String> {
-        if let Some(snapshot) = self.cached_device_snapshot() {
-            return snapshot
-                .status
-                .map(|status| NOISE_MODES[status.noise_control as usize].to_string());
-        }
-        self.with_device(|d| d.status(500))
-            .ok()
-            .map(|status| NOISE_MODES[status.noise_control as usize].to_string())
-    }
-
     // ------------------------------------------------------ mixer edits
 
     fn validate_sink(sink: &str) -> Result<(), AppError> {
@@ -518,6 +506,7 @@ impl Default for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsutil::TempDir;
     use crate::protocol::{Battery, SpareBattery};
 
     fn sample_cache() -> mixer::DeviceCache {
@@ -600,37 +589,6 @@ mod tests {
         assert!(!snap.connected);
         assert!(snap.status.is_none());
         assert_eq!(snap.error.as_deref(), Some("device unplugged"));
-    }
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "coldsteel-app-{}-{}-{}",
-                std::process::id(),
-                name,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl std::ops::Deref for TempDir {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
     }
 
     fn temp_dir(name: &str) -> TempDir {

@@ -79,11 +79,7 @@ mod kde {
     }
 
     fn qdbus() -> Option<&'static str> {
-        ["qdbus6", "qdbus"].into_iter().find(|bin| {
-            std::env::var_os("PATH").is_some_and(|paths| {
-                std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file())
-            })
-        })
+        ["qdbus6", "qdbus"].into_iter().find(|bin| crate::fsutil::find_in_path(bin).is_some())
     }
 
     fn run_script(bin: &str, js: &str) -> bool {

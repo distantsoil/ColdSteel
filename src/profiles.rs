@@ -13,6 +13,7 @@ use crate::config::{
     config_dir, load_mixer_state, update_mixer_state, ChannelTargets, Channels, DialMode,
     MixerState, CHANNELS,
 };
+use crate::fsutil::write_atomic;
 use crate::sonar::SonarFx;
 use crate::device::ArctisNovaPro;
 use crate::mixer;
@@ -263,27 +264,6 @@ pub fn validate_profile(profile: &mut Profile) -> Result<(), String> {
     Ok(())
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "profile.json".into());
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if let Err(first) = fs::rename(&tmp, path) {
-        if fs::remove_file(path).is_ok() {
-            fs::rename(&tmp, path).map_err(|e| format!("write {}: {e}", path.display()))?;
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("write {}: {first}", path.display()));
-        }
-    }
-    Ok(())
-}
-
 fn parse_profile(bytes: &[u8]) -> Result<Profile, String> {
     if bytes.len() > 256 * 1024 {
         return Err("profile file is too large".into());
@@ -386,26 +366,6 @@ pub fn export_profile(dir: &Path, name: &str) -> Result<String, String> {
     let mut body = serde_json::to_string_pretty(&profile).map_err(|e| e.to_string())?;
     body.push('\n');
     Ok(body)
-}
-
-/// Snapshot the current mixer state as a profile (used by CLI/web save).
-pub fn save_current_profile(
-    dir: &Path,
-    state_path: &Path,
-    name: &str,
-    description: &str,
-    matches: &[String],
-    anc: Option<&str>,
-    force: bool,
-) -> Result<String, String> {
-    let state = load_mixer_state(state_path);
-    let mut profile = Profile::from_mixer(name, &state);
-    profile.description = description.to_string();
-    profile.match_processes = matches.to_vec();
-    if let Some(anc) = anc {
-        profile.device.noise_control = Some(anc.to_string());
-    }
-    save_profile(dir, &mut profile, force)
 }
 
 pub fn assign_match(dir: &Path, name: &str, patterns: &[String]) -> Result<Profile, String> {
@@ -857,37 +817,7 @@ pub fn find_matching_profile(dir: &Path, process_names: &[String]) -> Option<(St
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "coldsteel-profiles-{}-{}-{}",
-                std::process::id(),
-                name,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl std::ops::Deref for TempDir {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::fsutil::TempDir;
 
     fn temp_dir(name: &str) -> TempDir {
         TempDir::new(name)
@@ -927,6 +857,8 @@ mod tests {
     fn slugify_and_patterns() {
         assert_eq!(slugify("My Game! 2026").unwrap(), "my-game-2026");
         assert!(slugify("!!!").is_err());
+        assert!(slugify("   ").is_err());
+        assert!(slugify(&"a".repeat(65)).is_err());
         assert!(process_pattern_matches("cs2", "cs2"));
         assert!(process_pattern_matches("cs*", "cs2.exe"));
         assert!(process_pattern_matches("*.exe", "game.exe"));
@@ -959,6 +891,21 @@ mod tests {
         let mut p = sample_profile("Good");
         p.schema = 2;
         assert!(validate_profile(&mut p).is_err());
+        for edit in [
+            (|p| p.name = "bad\nname".into()) as fn(&mut Profile),
+            |p| p.match_processes = vec!["../evil".into()],
+            |p| p.device.noise_control = Some("loud".into()),
+            |p| p.device.mic_gain = Some(0),
+        ] {
+            let mut p = sample_profile("Good");
+            edit(&mut p);
+            assert!(validate_profile(&mut p).is_err(), "should reject {p:?}");
+        }
+        let mut p = sample_profile("  Good  ");
+        p.match_processes = vec!["CS2.EXE".into(), " cs2.exe ".into(), "  Steam_App* ".into()];
+        validate_profile(&mut p).unwrap();
+        assert_eq!(p.name, "Good");
+        assert_eq!(p.match_processes, vec!["cs2.exe", "steam_app*"]);
     }
 
     #[test]
@@ -985,6 +932,9 @@ mod tests {
         assert_eq!(load_profile(&dir, "ranked-cs2-copy").unwrap().1.name, "Ranked CS2 Copy");
         assert!(import_profile(&dir, &source, None, false).is_err());
         assert!(import_profile(&dir, &source, None, true).is_ok());
+        let bad = dir.join("bad.txt");
+        fs::write(&bad, b"{not json").unwrap();
+        assert!(import_profile(&dir, &bad, None, false).is_err());
 
         delete_profile(&dir, "ranked-cs2-copy").unwrap();
         assert_eq!(list_profiles(&dir).len(), 2);
@@ -1000,6 +950,27 @@ mod tests {
         let found = find_matching_profile(&dir, &["Firefox".into(), "Game.EXE".into()]).unwrap();
         assert_eq!(found.0, "shooter");
         assert!(find_matching_profile(&dir, &["firefox".into()]).is_none());
+    }
+
+    #[test]
+    fn sound_settings_survive_save_load_and_apply() {
+        let dir = temp_dir("sonar");
+        let state_path = dir.join("state").join("mixer.json");
+        let mut state = MixerState { dial_mode: DialMode::Volume, ..Default::default() };
+        state.sonar.game.bass = 3.5;
+        state.sonar.game.spatial = true;
+        state.sonar.game.spatial_distance = 2.0;
+        state.sonar.game.spatial_immersion = 0.75;
+        state.sonar.game.filters[0].gain = -2.5;
+        state.sonar.game.filters[1].enabled = false;
+        let mut p = Profile::from_mixer("Night Mode", &state);
+        save_profile(&dir, &mut p, false).unwrap();
+        let (_, loaded) = load_profile(&dir, "Night Mode").unwrap();
+        assert_eq!(loaded.mixer.sonar, state.sonar);
+        let applied = apply_profile_mixer(&state_path, &loaded).unwrap();
+        assert_eq!(applied.sonar, state.sonar);
+        assert_eq!(applied.dial_mode, DialMode::Volume);
+        assert_eq!(load_mixer_state(&state_path).sonar, state.sonar);
     }
 
     #[test]
