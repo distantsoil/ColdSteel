@@ -70,3 +70,5 @@ ColdSteel working log. Append only; newest entry last.
   SignedUninstaller is set without a SignTool, so no signing library is needed.
 - Repositories created after 2026-07-15 have ID-based OIDC subjects; copying the
   older format from another project fails at the Azure login.
+- README has a download button for the signed installer. It links to releases/latest, so it
+  works only once a release includes coldsteel-windows-x86_64-setup.exe (v0.2.0 does not).

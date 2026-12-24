@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="280" height="64" viewBox="0 0 280 64" role="img" aria-label="Download for Windows, signed 64-bit installer">
+  <rect width="280" height="64" rx="6" fill="#0067c0"/>
+  <rect x=".5" y=".5" width="279" height="63" rx="5.5" fill="none" stroke="#fff" stroke-opacity=".18"/>
+  <path fill="#fff" d="M20 18h13v13H20zm15 0h13v13H35zM20 33h13v13H20zm15 0h13v13H35z"/>
+  <g fill="#fff" font-family="'Segoe UI Variable','Segoe UI',system-ui,-apple-system,Helvetica,Arial,sans-serif">
+    <text x="64" y="30" font-size="18" font-weight="600" textLength="192" lengthAdjust="spacingAndGlyphs">Download for Windows</text>
+    <text x="64" y="48" font-size="12.5" fill-opacity=".88" textLength="150" lengthAdjust="spacingAndGlyphs">Signed installer, 64-bit</text>
+  </g>
+</svg>

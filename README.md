@@ -5,6 +5,10 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/distantsoil/ColdSteel/releases/latest/download/coldsteel-windows-x86_64-setup.exe"><img src="assets/buttons/download-windows.svg" alt="Download the signed ColdSteel installer for Windows" height="56"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/sponsors/distantsoil"><img src="assets/buttons/github-sponsors.svg" alt="Sponsor on GitHub" height="30"></a>
   <a href="https://ko-fi.com/distantsoil"><img src="assets/buttons/ko-fi.svg" alt="Support me on Ko-fi" height="30"></a>
   <a href="https://donate.stripe.com/00wfZg3Hhgk3bV5eFw3Je00"><img src="assets/buttons/stripe.svg" alt="Donate with Stripe" height="30"></a>
@@ -266,9 +270,14 @@ volumes it changed.
 These builds compile and pass their tests on both systems in CI. Per-app volume
 still needs testing on real hardware, so please report what you find.
 
-**Windows:** run the installer. It installs for your user only and needs no
-administrator rights. The installer is not code signed, so SmartScreen may warn
-you; check the file's signature as described in [Verify a release](#verify-a-release).
+**Windows:** download and run the installer. It installs for your user only and
+needs no administrator rights.
+
+<a href="https://github.com/distantsoil/ColdSteel/releases/latest/download/coldsteel-windows-x86_64-setup.exe"><img src="assets/buttons/download-windows.svg" alt="Download the signed ColdSteel installer for Windows" height="56"></a>
+
+The app and installer are code signed. SmartScreen may still warn you about a
+new release until enough people have downloaded it; the warning should name a
+verified publisher, not "Unknown publisher".
 
 **macOS:** open the DMG and drag ColdSteel to Applications. The app is not
 notarized, so macOS blocks the first launch: allow it under System Settings >
