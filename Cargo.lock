@@ -677,7 +677,6 @@ dependencies = [
 name = "coldsteel"
 version = "0.2.0"
 dependencies = [
- "block2 0.6.2",
  "clap",
  "eframe",
  "ksni",
