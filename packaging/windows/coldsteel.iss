@@ -55,7 +55,12 @@ Type: files; Name: "{app}\.coldsteel.exe.new"
 procedure StopApp;
 var
   ResultCode: Integer;
+  Window: HWND;
 begin
+  { Lets the mixer restore app volumes; see watch_session_end in src/native/windows.rs. }
+  Window := FindWindowByClassName('ColdSteelSessionEnd');
+  if Window <> 0 then
+    SendMessage(Window, $0010 { WM_CLOSE }, 0, 0);
   if Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM coldsteel.exe', '',
     SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
     Sleep(1000); { let Windows release the file }

@@ -37,7 +37,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, GetMessageW, GetWindowLongW,
     GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, RegisterClassW, GWL_EXSTYLE,
-    MSG, WINDOW_EX_STYLE, WM_ENDSESSION, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    MSG, WINDOW_EX_STYLE, WM_CLOSE, WM_ENDSESSION, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
 use crate::mixer::StreamInfo;
@@ -604,7 +604,8 @@ pub fn on_console_close(flag: &'static AtomicBool) {
 /// user32.dll, as this one does; a hidden top-level window does.
 fn watch_session_end() {
     unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        if msg == WM_ENDSESSION && wp.0 != 0 {
+        // The installer sends WM_CLOSE here before it ends the process.
+        if (msg == WM_ENDSESSION && wp.0 != 0) || msg == WM_CLOSE {
             stop_and_wait();
         }
         DefWindowProcW(window, msg, wp, lp)

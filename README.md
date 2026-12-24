@@ -256,7 +256,8 @@ you; check the file's signature as described in [Verify a release](#verify-a-rel
 notarized, so macOS blocks the first launch: allow it under System Settings >
 Privacy & Security. The first time you turn an app down, macOS asks for
 permission to record system audio. ColdSteel needs it to change one app's
-volume, and does not save or send the audio.
+volume, and does not save or send the audio. The change can take up to 40
+seconds to apply after you allow it.
 
 To build from source, install the MSVC Rust toolchain on Windows or the Rust
 toolchain and Xcode command line tools on macOS:

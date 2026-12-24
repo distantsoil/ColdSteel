@@ -2375,17 +2375,21 @@ impl Drop for MixerDaemon {
 /// separate `mix run` already holds the lock, that one stays in charge.
 #[cfg(not(target_os = "linux"))]
 pub struct HostedMixer {
-    stop: std::sync::Arc<AtomicBool>,
+    stop: &'static AtomicBool,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 #[cfg(not(target_os = "linux"))]
 impl HostedMixer {
     pub fn spawn() -> Self {
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let stop = &STOP;
+        stop.store(false, Ordering::Relaxed);
+        // Restore app volumes at logoff, shutdown or an installer's request.
+        #[cfg(windows)]
+        crate::native::on_console_close(stop);
         let thread = thread::spawn(move || {
-            if let Err(e) = MixerDaemon::new(None, None, None).run_until(&flag) {
+            if let Err(e) = MixerDaemon::new(None, None, None).run_until(stop) {
                 eprintln!("coldsteel: {e}");
             }
         });

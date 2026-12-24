@@ -15,3 +15,8 @@ ColdSteel working log. Append only; newest entry last.
   excluding them (committed once as gitlinks, removed in the next commit).
 - Lesson: headless GUI screenshots need xvfb, libxkbcommon-x11-0 and
   mesa-vulkan-drivers.
+- Windows: stop the hosted mixer before the process ends (logoff, installer) or
+  Windows remembers the lowered app volumes. Hidden window ColdSteelSessionEnd.
+- macOS: per-app taps need 14.4 and the system audio permission; taps listen
+  first and only mute an app after its sound has arrived.
+- Not yet run on real audio hardware: Windows set-volume/sessions, macOS taps.
