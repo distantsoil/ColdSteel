@@ -3093,7 +3093,7 @@ impl Gui {
                                 );
                                 return;
                             }
-                            ui.add_enabled_ui(mixer::HAS_EFFECTS || !is_channel, |ui| {
+                            ui.add_enabled_ui(mixer::HAS_EFFECTS, |ui| {
                                 self.preset_combo(ui, scope, (inner_w - 8.0).max(40.0))
                             });
                         });
@@ -4106,8 +4106,8 @@ impl Gui {
                 self.preset_draft.preset = renamed.clone();
                 self.preset_name = renamed.clone();
                 self.preset_rename.clear();
-                if was_applied {
-                    self.set_channel_preset(channel, &renamed);
+                if was_applied && !self.set_channel_preset(channel, &renamed) {
+                    return;
                 }
                 self.note(Ok(()), &format!("Renamed preset to \"{renamed}\""));
             }
@@ -4121,10 +4121,11 @@ impl Gui {
             return;
         }
         let state = &self.snap.mixer.state;
-        if state.sonar.get(channel).is_some_and(|fx| fx.preset == name) {
-            self.set_channel_preset(channel, "Flat");
-        }
+        let was_applied = state.sonar.get(channel).is_some_and(|fx| fx.preset == name);
         self.load_preset_draft("Flat");
+        if was_applied && !self.set_channel_preset(channel, "Flat") {
+            return;
+        }
         self.note(Ok(()), &format!("Deleted preset \"{name}\" and selected Flat"));
     }
 

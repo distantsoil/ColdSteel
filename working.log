@@ -20,3 +20,14 @@ ColdSteel working log. Append only; newest entry last.
 - macOS: per-app taps need 14.4 and the system audio permission; taps listen
   first and only mute an app after its sound has arrived.
 - Not yet run on real audio hardware: Windows set-volume/sessions, macOS taps.
+
+2026-12-24  Settings-loss fix and safe cleanups
+- All settings writes go through fsutil::write_atomic. Never delete the target
+  to make a rename work; on Windows retry briefly, then fail with the old file.
+- Before changing and saving a file, use fsutil::read_for_update: only a missing
+  file counts as empty. Corrupt files are backed up as *.json.corrupt.bak.
+- The PipeWire graph restarts when its rendered config changes, so renaming a
+  preset or editing a disabled filter no longer restarts audio.
+- gui.rs refactor was checked by comparing screenshots of all 13 pages.
+- Kept on purpose: transport.rs Windows FFI (no headset to test with), App
+  setters (web panel error codes), the four painted sliders.
