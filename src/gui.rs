@@ -364,6 +364,9 @@ struct Gui {
     gamesense_handle: Option<crate::gamesense::GameSenseHandle>,
     gamesense_error: Option<String>,
     gamesense_port_text: String,
+    web_panel: Option<crate::web::WebPanel>,
+    web_panel_error: Option<String>,
+    web_panel_port_text: String,
     detected_devices: Vec<crate::devices::SteelSeriesDevice>,
     last_device_scan: Instant,
     confirm_delete: Option<String>,
@@ -443,6 +446,7 @@ impl Gui {
         let initial_active_profile = snap.active_profile.clone();
         let replay_cfg = replay::load_config();
         let gamesense_port_text = desktop_cfg.gamesense_port.to_string();
+        let web_panel_port_text = desktop_cfg.web_panel_port.to_string();
         let chatmix_reporting = desktop_cfg.chatmix_reporting;
         let sonar_icon = desktop_cfg.sonar_icon;
         let (snap_tx, snap_rx) = mpsc::channel();
@@ -545,6 +549,9 @@ impl Gui {
             gamesense_handle: None,
             gamesense_error: None,
             gamesense_port_text,
+            web_panel: None,
+            web_panel_error: None,
+            web_panel_port_text,
             detected_devices: Vec::new(),
             last_device_scan: Instant::now(),
             confirm_delete: None,
@@ -631,6 +638,7 @@ impl Gui {
                 Err(e) => gui.gamesense_error = Some(e),
             }
         }
+        gui.restart_web_panel();
         gui.detected_devices = crate::devices::detect();
         gui
     }
@@ -5474,6 +5482,8 @@ impl Gui {
             });
             ui.add_space(12.0);
         }
+        self.web_panel_card(ui);
+        ui.add_space(12.0);
         card(ui, |ui| {
             card_header(ui, "GAMESENSE OLED EVENTS", |ui| {
                 match (&self.gamesense_handle, &self.gamesense_error) {
@@ -5571,6 +5581,81 @@ impl Gui {
             ui.label(
                 RichText::new(
                     "Game clients POST GameSense JSON to the loopback port above. Events render on the base-station OLED; the SteelSeries UI returns after 30 seconds idle.",
+                )
+                .size(11.5)
+                .color(TEXT_MUTED),
+            );
+        });
+    }
+
+    /// Match the web panel server to the saved setting.
+    fn restart_web_panel(&mut self) {
+        // Stop the old server first so the same port can be reused.
+        self.web_panel = None;
+        self.web_panel_error = None;
+        if self.desktop_cfg.web_panel_enabled {
+            match crate::web::WebPanel::spawn(self.desktop_cfg.web_panel_port) {
+                Ok(panel) => self.web_panel = Some(panel),
+                Err(e) => self.web_panel_error = Some(e),
+            }
+        }
+    }
+
+    fn web_panel_card(&mut self, ui: &mut egui::Ui) {
+        card(ui, |ui| {
+            card_header(ui, "WEB PANEL", |ui| {
+                match (&self.web_panel, &self.web_panel_error) {
+                    (Some(_), _) => status_pill(ui, "Running", GOOD),
+                    (None, Some(_)) => status_pill(ui, "Error", BAD),
+                    (None, None) => status_pill(ui, "Off", TEXT_MUTED),
+                }
+            });
+            ui.add_space(10.0);
+            let mut changed = ui
+                .checkbox(&mut self.desktop_cfg.web_panel_enabled, "Enable the web panel")
+                .changed();
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new("Port").size(12.0).color(TEXT_MUTED));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.web_panel_port_text).desired_width(72.0),
+                );
+                if button_sized(ui, "Apply", BtnKind::Secondary, 72.0, 28.0).clicked() {
+                    match self.web_panel_port_text.trim().parse::<u16>() {
+                        Ok(port) if port > 0 => {
+                            self.desktop_cfg.web_panel_port = port;
+                            changed = true;
+                        }
+                        _ => self.message = "Port must be between 1 and 65535".into(),
+                    }
+                }
+                if let Some(panel) = &self.web_panel {
+                    if button_sized(ui, "Open in browser", BtnKind::Primary, 132.0, 28.0).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(panel.url()));
+                    }
+                }
+            });
+            if changed {
+                self.restart_web_panel();
+                if let Err(e) = crate::desktop::save_config(&self.desktop_cfg) {
+                    self.message = e;
+                }
+            }
+            ui.add_space(8.0);
+            let (text, color) = match (&self.web_panel, &self.web_panel_error) {
+                (Some(panel), _) => (format!("Running at {}", panel.url()), GOOD),
+                (None, Some(error)) => (error.clone(), BAD),
+                (None, None) => (
+                    "Touch-friendly headset, mixer and profile controls in your browser.".into(),
+                    TEXT_MUTED,
+                ),
+            };
+            ui.label(RichText::new(text).size(11.5).color(color));
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Runs while ColdSteel is open, including in the tray. Only this computer can open it; other devices on your network cannot.",
                 )
                 .size(11.5)
                 .color(TEXT_MUTED),

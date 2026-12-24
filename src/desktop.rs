@@ -19,6 +19,8 @@ pub struct DesktopConfig {
     pub autostart_enabled: bool,
     pub gamesense_enabled: bool,
     pub gamesense_port: u16,
+    pub web_panel_enabled: bool,
+    pub web_panel_port: u16,
     pub chatmix_reporting: bool,
     pub sonar_icon: bool,
 }
@@ -30,6 +32,8 @@ impl Default for DesktopConfig {
             autostart_enabled: false,
             gamesense_enabled: false,
             gamesense_port: 27301,
+            web_panel_enabled: false,
+            web_panel_port: 8787,
             chatmix_reporting: true,
             sonar_icon: true,
         }

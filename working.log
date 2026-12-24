@@ -31,3 +31,11 @@ ColdSteel working log. Append only; newest entry last.
 - gui.rs refactor was checked by comparing screenshots of all 13 pages.
 - Kept on purpose: transport.rs Windows FFI (no headset to test with), App
   setters (web panel error codes), the four painted sliders.
+
+2026-12-24  Web panel as an option, touch controls
+- Settings > Desktop > Web panel (off by default, port 8787) hosts it in the
+  app; `coldsteel serve` still works. Loopback only: it has no login.
+- tiny_http frees its port shortly after the server is dropped, so a restart on
+  the same port has to retry the bind.
+- Touch sliders: refreshes skip the held slider (touch may not focus it), and a
+  swipe that turns into a scroll (pointercancel) restores the old value.

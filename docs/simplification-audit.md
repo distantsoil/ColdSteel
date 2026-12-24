@@ -10,7 +10,7 @@ Potential: about 5,000 lines, or 2,500 if the web panel and soak script stay.
 
 | Item | Lines | Trade-off |
 | --- | --- | --- |
-| Delete the web panel (`src/web.rs`, `src/webui/`, `coldsteel serve`) | 1,880 | Undocumented and duplicated by the GUI and CLI, but it removes a subcommand |
+| Delete the web panel (`src/web.rs`, `src/webui/`, `coldsteel serve`) | 1,880 | **Kept** by decision; now an option in Settings > Desktop |
 | Delete `scripts/soak-linux.sh` | 565 | Nothing references it; keep it if it is your pre-release check |
 | Drop `profile watch` | 50 | `mix run` already watches setups |
 | Build eframe with `glow` instead of `wgpu` | 0 | About 36 fewer locked packages; changes the renderer, so test each OS |
@@ -25,7 +25,7 @@ Potential: about 5,000 lines, or 2,500 if the web panel and soak script stay.
 | `TempDir` test helper copied 11 times | 200 | **done** |
 | Atomic file write copied 8 times | 130 | **done** |
 | `transport.rs`: hand-written Windows FFI, replace with the `windows` crate | 120 | **kept**: device access, needs a headset to test |
-| `App` setters repeat the checks in `mixer::set_*` | 100 | **kept**: they set the web panel's error codes, so decide that first |
+| `App` setters repeat the checks in `mixer::set_*` | 100 | **kept**: they set the web panel's error codes, which stays |
 | `gui.rs`: EQ filter editor written twice | 95 | **done** |
 | `gui.rs`: repeated "store new mixer state" match, 17 sites | 90 | **done** |
 | File-lock helpers with per-OS branches, use `std::fs::File::lock` | 90 | **done** |

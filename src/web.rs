@@ -2,8 +2,9 @@
 
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -86,6 +87,7 @@ impl WebApp {
             .collect();
         json!({
             "version": env!("CARGO_PKG_VERSION"),
+            "pipewire": cfg!(target_os = "linux"),
             "device": device,
             "mixer": mix,
             "channels": CHANNELS,
@@ -701,6 +703,14 @@ fn handle_request(app: &WebApp, mut request: Request, port: u16) {
     }
 }
 
+/// Serve requests until `server` is unblocked.
+fn run(server: &Server, port: u16) {
+    let app = WebApp::new();
+    for request in server.incoming_requests() {
+        handle_request(&app, request, port);
+    }
+}
+
 pub fn serve(host: &str, port: u16, open_browser: bool) -> Result<(), String> {
     if !["127.0.0.1", "localhost", "::1"].contains(&host) {
         return Err("refusing to bind the control panel to a non-loopback address".into());
@@ -714,62 +724,56 @@ pub fn serve(host: &str, port: u16, open_browser: bool) -> Result<(), String> {
     };
     println!("ColdSteel control panel: {url}");
     if open_browser {
-        let _ = open_in_browser(&url);
+        let _ = crate::replay::open_path(url.as_ref());
     }
-    let app = WebApp::new();
-    for request in server.incoming_requests() {
-        handle_request(&app, request, port);
-    }
+    run(&server, port);
     Ok(())
 }
 
-fn open_in_browser(url: &str) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut child = Command::new("xdg-open")
-            .arg(url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("xdg-open: {e}"))?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
+/// The panel hosted by the desktop app; dropping it stops the server.
+pub struct WebPanel {
+    server: Arc<Server>,
+    port: u16,
+    join: Option<JoinHandle<()>>,
+}
+
+impl WebPanel {
+    pub fn spawn(port: u16) -> Result<Self, String> {
+        // A server that was just dropped lets go of its port a moment later.
+        let mut bound = Server::http(("127.0.0.1", port));
+        for _ in 0..10 {
+            if bound.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            bound = Server::http(("127.0.0.1", port));
+        }
+        let server =
+            bound.map_err(|e| format!("web panel could not use port {port}: {e}"))?;
+        let server = Arc::new(server);
+        let thread_server = Arc::clone(&server);
+        let join = std::thread::Builder::new()
+            .name("web-panel".into())
+            .spawn(move || run(&thread_server, port))
+            .map_err(|e| format!("spawn web panel thread: {e}"))?;
+        Ok(Self {
+            server,
+            port,
+            join: Some(join),
+        })
     }
-    #[cfg(windows)]
-    {
-        let mut child = Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("start browser: {e}"))?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
+
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/", self.port)
     }
-    #[cfg(target_os = "macos")]
-    {
-        let mut child = Command::new("open")
-            .arg(url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("open: {e}"))?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-    {
-        let _ = url;
-        Err("no browser launcher on this platform".into())
+}
+
+impl Drop for WebPanel {
+    fn drop(&mut self) {
+        self.server.unblock();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
     }
 }
 
@@ -1075,11 +1079,35 @@ mod tests {
     }
 
     #[test]
+    fn hosted_panel_serves_and_frees_its_port_when_dropped() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let free = Server::http(("127.0.0.1", 0)).unwrap();
+        let port = free.server_addr().to_ip().unwrap().port();
+        assert!(WebPanel::spawn(port).is_err(), "port is taken");
+        drop(free);
+        let panel = WebPanel::spawn(port).unwrap();
+        assert_eq!(panel.url(), format!("http://127.0.0.1:{port}/"));
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(stream, "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut page = String::new();
+        stream.read_to_string(&mut page).unwrap();
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        drop(panel);
+        let restarted = WebPanel::spawn(port).unwrap();
+        drop(restarted);
+        let gone = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            TcpStream::connect(("127.0.0.1", port)).is_err()
+        });
+        assert!(gone, "the listener is still running");
+    }
+
+    #[test]
     fn http_handler_rejects_bad_host_method_origin_and_oversized_body() {
         use std::io::{Read, Write};
         use std::net::TcpStream;
-        use std::sync::Arc;
-        use std::time::Duration;
 
         let dir = temp_dir("http");
         let app = Arc::new(WebApp::with_paths(

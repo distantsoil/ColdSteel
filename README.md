@@ -104,6 +104,14 @@ the ColdSteel window is focused, or bind `coldsteel replay save` as a global
 shortcut in your desktop's keyboard settings. On Wayland, the first start asks
 for screen-capture permission.
 
+### Web panel
+
+The web panel puts the headset, mixer and setup controls in a browser, with
+large controls for touchscreens. It is off by default. Turn it on in
+**Settings > Desktop > Web panel**, or run `coldsteel serve --open` without the
+desktop app. It has no login, so it only accepts connections from the same
+computer.
+
 ## Install on Linux
 
 You need a PipeWire session with `pipewire-pulse` and WirePlumber.
