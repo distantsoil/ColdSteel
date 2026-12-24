@@ -64,3 +64,9 @@ ColdSteel working log. Append only; newest entry last.
   after a drag to 0 would restore 1%.
 - Windows CI: two `Instant::now()` calls can be equal, so an expiry check must
   treat "exactly now" as expired everywhere.
+
+2026-12-24  Windows signing (Azure Artifact Signing)
+- sign-windows.yml: Inno Setup stops to have its uninstaller signed when
+  SignedUninstaller is set without a SignTool, so no signing library is needed.
+- Repositories created after 2026-07-15 have ID-based OIDC subjects; copying the
+  older format from another project fails at the Azure login.

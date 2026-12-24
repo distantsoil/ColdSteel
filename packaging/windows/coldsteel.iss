@@ -32,6 +32,11 @@ WizardStyle=modern
 CloseApplications=no
 OutputDir=..\..\dist
 OutputBaseFilename=coldsteel-windows-x86_64-setup
+; Set by sign-windows.yml: Inno Setup puts the uninstaller here to be signed, then uses it.
+#ifdef UninstallerDir
+SignedUninstaller=yes
+SignedUninstallerDir={#UninstallerDir}
+#endif
 
 [Tasks]
 Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked

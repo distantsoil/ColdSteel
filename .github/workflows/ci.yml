@@ -7,3 +7,8 @@ on:
 jobs:
   build:
     uses: ./.github/workflows/build.yml
+
+  # Tries the Windows signing steps with a throwaway certificate.
+  sign-windows:
+    needs: build
+    uses: ./.github/workflows/sign-windows.yml
