@@ -23,17 +23,14 @@
   <a href="https://github.com/distantsoil/ColdSteel"><img src="https://img.shields.io/badge/source-GitHub-181717?logo=github" alt="ColdSteel on GitHub"></a>
 </p>
 
-ColdSteel controls SteelSeries Arctis headsets and mixes game, chat, media, and
-microphone audio through PipeWire. The desktop app, command line, and mixer
-daemon ship as one native Rust binary.
+ColdSteel controls SteelSeries Arctis headsets and mixes game, chat, media and
+microphone audio. It is one native Rust binary with a desktop app and a command
+line. Linux is the primary platform; Windows and macOS are in testing.
 
-Linux is the primary platform. Windows and macOS builds are in testing, with
-per-app volume in place of the PipeWire mixer.
-ColdSteel keeps settings in local JSON files, requires no account, and sends no
-telemetry. It is an independent project, not affiliated with or endorsed by
-SteelSeries.
+No account and no telemetry. ColdSteel is independent, not affiliated with or
+endorsed by SteelSeries.
 
-[Hardware](#supported-hardware) | [Features](#features) | [Install](#install-on-linux) | [Commands](#command-line) | [Platforms](#platform-status) | [Limits](#limits-and-known-issues)
+[Hardware](#supported-hardware) | [Features](#features) | Install: [Linux](#install-on-linux), [Windows](#install-on-windows), [macOS](#install-on-macos) | [Commands](#command-line) | [Platforms](#platform-status) | [Limits](#limits-and-known-issues)
 
 ## Supported hardware
 
@@ -43,10 +40,7 @@ SteelSeries.
 | Arctis Nova 1 (3.5 mm or USB DAC) | Mixer only |
 | Any other headset with a PipeWire output | Mixer only |
 
-Headset controls talk to the Nova Pro Wireless base station over USB HID. The
-mixer works with any PipeWire output, so it does not need an Arctis headset.
-Run `coldsteel devices` to list the SteelSeries devices it finds and their
-support level.
+`coldsteel devices` lists the SteelSeries devices it finds and what each supports.
 
 ## Features
 
@@ -54,79 +48,75 @@ support level.
 
 ### PipeWire mixer
 
-ColdSteel creates Game, Chat, Media, and Aux outputs in PipeWire and mixes
-them into a chosen headset or speakers. Each channel has its own volume, and
-app routing persists between sessions.
+ColdSteel adds Game, Chat, Media and Aux outputs to PipeWire and mixes them into
+your headset or speakers. Each has its own volume, and app routing is remembered.
 
 ![Audio page with Master, Game, Chat, Media, Aux and Mic faders, app routing, and the ChatMix slider](assets/screenshots/audio.png)
 
-The base-station dial balances Game against Chat or controls the selected
-output volume. Volume mode suits a 3.5 mm line-out feeding monitors.
-
-- Game, Media, and Aux support spatial audio through PipeWire's SOFA HRTF
-  renderer, falling back to stereo EQ without a SOFA file.
-- Microphone noise suppression uses RNNoise when the optional
-  `noise-suppression-for-voice` plugin is installed.
+- The base-station dial balances Game against Chat, or sets the output volume.
+- Game, Media and Aux support spatial audio with a SOFA file, and stereo EQ
+  without one.
+- Microphone noise suppression needs the optional `noise-suppression-for-voice`
+  plugin.
 
 ### Headset controls and OLED
 
-The Engine page changes settings on the Nova Pro Wireless base station:
-ten-band EQ, volume, gain, sidetone, microphone level, noise control, and auto
-power-off. It also reports the headset battery and the spare battery in the
-base station.
+The Engine page sets the ten-band EQ, volume, gain, sidetone, microphone level,
+noise control and auto power-off on the Nova Pro Wireless. It also shows the
+charge of the headset battery and the spare.
 
 ![Engine page with the ten-band equalizer, volume, gain, sidetone and microphone controls](assets/screenshots/engine.png)
 
-You can draw uppercase text or a PBM image on the base-station OLED, restore
-the SteelSeries screen, and show GameSense-style game events there.
+The base-station OLED can show your own text or image, or GameSense-style game
+events.
 
 ### Channel presets
 
-Profiles (called `preset` on the command line) are per-channel sound presets.
-Start from a built-in preset, adjust the EQ, and save your own. The preset
-library imports and exports as JSON.
+Profiles (`preset` on the command line) are sound presets for one channel. Start
+from a built-in one, adjust the EQ and save your own. They import and export as
+JSON.
 
 ![Profiles page with the Game channel presets and a parametric equalizer curve](assets/screenshots/profiles.png)
 
 ### Game-triggered setups
 
-A setup (called `profile` on the command line) saves the mixer and optionally
-the headset settings. Link it to a process name; ColdSteel applies it when that
-process starts and restores the previous mixer state when the process exits.
-Headset settings are not restored automatically.
+A setup (`profile` on the command line) saves the mixer and, optionally, the
+headset settings. Link it to a program and it applies when the program starts.
+The previous mixer state returns on exit; headset settings do not.
 
 ![Setups page with a saved setup that is active because Firefox is open](assets/screenshots/setups.png)
 
 ### Instant replay
 
-Instant replay keeps a rolling recording through `gpu-screen-recorder` with
-configurable pre-roll and post-roll. Clips can be browsed and played in the app
-using `ffmpeg` and `ffplay`.
+Instant replay keeps a rolling recording through `gpu-screen-recorder`. Browse
+and play clips in the app with `ffmpeg` and `ffplay`.
 
 ![Replay page with buffer length, frame rate and folder settings, saved clips and the built-in player](assets/screenshots/replay.png)
 
-The buffer is manual (there is no game detection): Alt+F10 saves a clip while
-the ColdSteel window is focused, or bind `coldsteel replay save` as a global
-shortcut in your desktop's keyboard settings. On Wayland, the first start asks
-for screen-capture permission.
+Start the buffer yourself; ColdSteel does not detect games. Alt+F10 saves a clip
+while its window is focused. For a global shortcut, bind `coldsteel replay save`
+in your desktop settings. Wayland asks for screen-capture permission the first
+time.
 
 ### Web panel
 
-The web panel puts the headset, mixer and setup controls in a browser, with
-large controls for touchscreens. It is off by default. Turn it on in
-**Settings > Desktop > Web panel**, or run `coldsteel serve --open` without the
-desktop app. By default only the same computer can open it.
+Control the headset, mixer and setups from a browser, with large controls for
+touchscreens. Phones and tablets get tabs; **Live** has just the batteries, mixer
+and mute buttons.
 
-Phones and tablets show it as tabs. **Live** holds only the battery levels and
-the mixer, with a mute button for the output, each channel and the microphone.
+The panel is off by default. Turn it on in **Settings > Desktop > Web panel**.
+At first only the same computer can open it. To add a phone or tablet:
 
-To use it from a phone or tablet, also turn on **Allow paired phones and
-tablets on this network**, choose **Pair a device**, then open the address shown
-and enter the code. Each code pairs one device and expires after 5 minutes.
-Devices stay paired until you remove them, one at a time or all at once, in the
-same place. The connection is plain HTTP, so use this only on a network you
-trust, and allow ColdSteel through the computer's firewall if a device cannot
-connect. `coldsteel serve` never accepts other devices.
+1. Turn on **Allow paired phones and tablets on this network**.
+2. Choose **Pair a device**, open the address shown and enter the code within
+   5 minutes.
+
+Devices stay paired until you remove them there. The connection is plain HTTP, so
+use it only on a network you trust. If a device cannot connect, allow ColdSteel
+through the computer's firewall.
+
+`coldsteel serve --open` runs the panel without the desktop app, for the same
+computer only.
 
 ## Install on Linux
 
@@ -134,7 +124,7 @@ You need a PipeWire session with `pipewire-pulse` and WirePlumber.
 
 ### CachyOS and Arch Linux
 
-Download the package for x86-64 and install it:
+On x86-64:
 
 ```bash
 curl -fLO https://github.com/distantsoil/ColdSteel/releases/latest/download/coldsteel-linux-x86_64.pkg.tar.zst
@@ -142,13 +132,9 @@ sudo pacman -U coldsteel-linux-x86_64.pkg.tar.zst
 systemctl --user enable --now coldsteel-mixer.service
 ```
 
-This installs the binary, a desktop entry, a udev rule for base-station access
-and a systemd user service for the mixer. Install `gpu-screen-recorder` for
+To upgrade, run the first two commands again. Install `gpu-screen-recorder` for
 instant replay and `noise-suppression-for-voice` for microphone noise
-suppression.
-
-To upgrade, run the first two commands again. The in-app updater does not
-replace package-managed binaries. ColdSteel is not in the AUR yet.
+suppression. ColdSteel is not in the AUR yet.
 
 To build the package yourself, or on ARM:
 
@@ -191,18 +177,13 @@ systemctl --user daemon-reload
 systemctl --user enable --now coldsteel-mixer.service
 ```
 
-The service expects `~/.local/bin/coldsteel`. Edit `ExecStart` if you installed
-the binary elsewhere.
+If you installed the binary elsewhere, edit `ExecStart` in that file.
 
 ### Verify a release
 
-Release binaries and `SHA256SUMS` are signed with
-[Minisign](https://jedisct1.github.io/minisign/). The public key is
-`packaging/coldsteel-minisign.pub` (key ID `83EEC7B77353D0F0`).
-`coldsteel update install` downloads the matching `.minisig` file and verifies it
-against the public key embedded in the binary before replacing anything.
-
-To check a downloaded binary manually (install `minisign` first if needed):
+Release files are signed with [Minisign](https://jedisct1.github.io/minisign/),
+key ID `83EEC7B77353D0F0`. `coldsteel update install` checks the signature for
+you. To check a download yourself:
 
 ```bash
 minisign -Vm coldsteel-linux-x86_64 -p packaging/coldsteel-minisign.pub
@@ -210,8 +191,7 @@ minisign -Vm coldsteel-linux-x86_64 -p packaging/coldsteel-minisign.pub
 
 ## Command line
 
-Open the app with `coldsteel gui`, or start it in the tray with
-`coldsteel gui --tray`. Everyday controls are also available as commands:
+`coldsteel gui` opens the app; add `--tray` to start it in the tray.
 
 ```bash
 # Headset
@@ -247,12 +227,11 @@ coldsteel replay on
 coldsteel replay save
 ```
 
-Use `coldsteel --help` or `coldsteel <command> --help` for the rest. If you do
-not use the systemd service, run the mixer in the foreground with
+`coldsteel --help` lists the rest. Without the systemd service, run the mixer with
 `coldsteel mix run`.
 
-Settings, presets and setups are stored in `~/.config/coldsteel/`. Replay clips
-go to `~/Videos/ColdSteel` by default.
+Settings are stored in `~/.config/coldsteel/`. Replay clips go to
+`~/Videos/ColdSteel` by default.
 
 ## Platform status
 
@@ -267,25 +246,19 @@ go to `~/Videos/ColdSteel` by default.
 | Channel EQ, spatial audio, microphone effects | Yes | No | No |
 | Instant replay | Yes | No | No |
 
-Windows and macOS have no virtual outputs. Instead you assign each app to a
-channel on the Audio page, and ColdSteel sets that app's volume. The mixer runs
-while the app is open, including in the tray, so there is no service to set up.
-Apps you have not assigned are left alone. Closing ColdSteel restores the
-volumes it changed.
+On Windows and macOS, you assign each app to a channel on the Audio page and
+ColdSteel sets that app's volume while it is open or in the tray. It leaves other
+apps alone and restores the volumes it changed when you quit.
 
-These builds compile and pass their tests on both systems in CI. Per-app volume
-still needs testing on real hardware, so please report what you find.
+Both versions pass their automated tests, but per-app volume still needs testing
+on real hardware. Please report what you find.
 
 ### Install on Windows
 
-Download and run the installer. It installs for your user only and
-needs no administrator rights.
-
 <a href="https://github.com/distantsoil/ColdSteel/releases/latest/download/coldsteel-windows-x86_64-setup.exe"><img src="assets/buttons/download-windows.svg" alt="Download the signed ColdSteel installer for Windows" height="56"></a>
 
-The app and installer are code signed. SmartScreen may still warn you about a
-new release until enough people have downloaded it; the warning should name a
-verified publisher, not "Unknown publisher".
+The installer is code signed and needs no administrator rights. SmartScreen may
+still warn about a new release; check that it names a verified publisher.
 
 ### Install on macOS
 
@@ -294,19 +267,18 @@ Download the DMG for your Mac, open it and drag ColdSteel to Applications:
 - [Apple silicon](https://github.com/distantsoil/ColdSteel/releases/latest/download/coldsteel-macos-aarch64.dmg) (M1 or newer)
 - [Intel](https://github.com/distantsoil/ColdSteel/releases/latest/download/coldsteel-macos-x86_64.dmg)
 
-**The macOS app is unsigned:** it has no Apple developer certificate and is not
-notarized. macOS blocks the first launch, so open it once, then choose **Open
-Anyway** under System Settings > Privacy & Security.
+**The macOS app is unsigned** and not notarized, so macOS blocks the first launch.
+Open it once, then choose **Open Anyway** under System Settings > Privacy &
+Security.
 
-The first time you turn an app down, macOS asks for
-permission to record system audio. ColdSteel needs it to change one app's
-volume, and does not save or send the audio. The change can take up to 40
-seconds to apply after you allow it.
+The first time you turn an app down, macOS asks for permission to record system
+audio. ColdSteel needs it to change that app's volume, and does not save or send
+the audio. The change can take up to 40 seconds to apply after you allow it.
 
 ### Build on Windows or macOS
 
-Install the MSVC Rust toolchain on Windows or the Rust
-toolchain and Xcode command line tools on macOS:
+You need the Rust toolchain (MSVC on Windows), plus the Xcode command line tools
+on macOS.
 
 ```bash
 cargo build --release --locked --bin coldsteel
@@ -314,25 +286,29 @@ cargo build --release --locked --bin coldsteel
 
 ## Limits and known issues
 
-**Does it replace SteelSeries GG?** Only for the features listed here;
-ColdSteel cannot update headset firmware.
+**Does it replace SteelSeries GG?** Only for the features listed here. It cannot
+update headset firmware.
 
-**Will my other Arctis headset get EQ, ANC or battery controls?** Not yet:
-those controls need the Nova Pro Wireless base station. Other headsets can use
-the mixer.
+**Will my other Arctis headset get EQ, ANC or battery controls?** Not yet. Those
+need the Nova Pro Wireless base station.
 
-**Is every headset command verified?** No: some settings come from community
-reverse engineering and have not all been rechecked on real hardware.
-ColdSteel clamps values before sending them.
+**Is every headset command verified?** No. Some come from community reverse
+engineering and have not all been rechecked on real hardware. ColdSteel limits
+values to a set range before sending them.
 
-**Does it use the network?** ColdSteel contacts GitHub only when you use the
-update controls or run `coldsteel update check` or `install`. Downloads are checked against the
-release's SHA-256 file and its Minisign signature using the embedded public
-key; a release without a valid signature is not installed.
+**Does it use the network?** Only to contact GitHub when you use the update
+controls or commands. It will not install a release without a valid signature.
 
-**The base station is connected but not found.** Reload the udev rules as shown
-above and reconnect it. If your system exposes several HID nodes, choose one
-with `COLDSTEEL_HIDRAW=/dev/hidrawN`.
+**The base station is connected but not found.** On Linux, reload the udev rules
+and reconnect it:
+
+```bash
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=hidraw
+```
+
+If your system shows several HID nodes, choose one with
+`COLDSTEEL_HIDRAW=/dev/hidrawN`.
 
 **OLED text appears in capitals.** The built-in font is uppercase only. Images
 must be PBM and are clipped to 128x64, not scaled.
@@ -348,11 +324,6 @@ sending a code change, run:
 cargo test --locked
 ```
 
-Sponsorship and donations are handled through
-[GitHub Sponsors](https://github.com/sponsors/distantsoil),
-[Ko-fi](https://ko-fi.com/distantsoil), or
-[Stripe](https://donate.stripe.com/00wfZg3Hhgk3bV5eFw3Je00).
-
 ## Credits
 
 The protocol and PipeWire work was informed by
@@ -365,9 +336,7 @@ no code was copied from GPL-3 sources.
 
 ## License
 
-ColdSteel was created by Mark Crowle-Groves (2026), is available under the
-[MIT License](LICENSE), and lives at
-[github.com/distantsoil/ColdSteel](https://github.com/distantsoil/ColdSteel).
+[MIT](LICENSE), Mark Crowle-Groves, 2026.
 
 SteelSeries, Arctis and GameSense are names used by SteelSeries. They appear
 here only to describe compatibility.
