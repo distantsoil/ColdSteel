@@ -21,7 +21,8 @@ ColdSteel controls SteelSeries Arctis headsets and mixes game, chat, media, and
 microphone audio through PipeWire. The desktop app, command line, and mixer
 daemon ship as one native Rust binary.
 
-Linux is the primary platform; macOS and Windows builds are coming soon.
+Linux is the primary platform. Windows and macOS builds are in testing, with
+per-app volume in place of the PipeWire mixer.
 ColdSteel keeps settings in local JSON files, requires no account, and sends no
 telemetry. It is an independent project, not affiliated with or endorsed by
 SteelSeries.
@@ -170,7 +171,7 @@ the binary elsewhere.
 Release binaries and `SHA256SUMS` are signed with
 [Minisign](https://jedisct1.github.io/minisign/). The public key is
 `packaging/coldsteel-minisign.pub` (key ID `83EEC7B77353D0F0`).
-`coldsteel update` downloads the matching `.minisig` file and verifies it
+`coldsteel update install` downloads the matching `.minisig` file and verifies it
 against the public key embedded in the binary before replacing anything.
 
 To check a downloaded binary manually (install `minisign` first if needed):
@@ -229,19 +230,36 @@ go to `~/Videos/ColdSteel` by default.
 
 | | Linux | Windows | macOS |
 | --- | --- | --- | --- |
-| Status | Primary platform | Coming soon | Coming soon |
-| Desktop app | Yes | Builds today | Builds today |
-| Headset settings and OLED | Yes | Builds today | Builds today |
-| PipeWire mixer and app routing | Yes | No | No |
+| Status | Primary platform | In testing | In testing |
+| Desktop app and tray | Yes | Yes | Yes |
+| Headset settings and OLED | Yes | Yes | Yes |
+| Game, Chat, Media and Aux volume, ChatMix dial | Yes | Yes | macOS 14.4 or newer |
+| Game-triggered setups | Yes | Yes | Yes |
+| VU meters | Yes | Yes | Apps ColdSteel is turning down |
+| Channel EQ, spatial audio, microphone effects | Yes | No | No |
 | Instant replay | Yes | No | No |
-| VU meters and tray | Yes | No | No |
 
-Windows and macOS are not release-ready. CI builds and tests the code on both,
-and headset control has been tried on Windows with a real `1038:12e0` base
-station. Linux-only features appear as unavailable there.
+Windows and macOS have no virtual outputs. Instead you assign each app to a
+channel on the Audio page, and ColdSteel sets that app's volume. The mixer runs
+while the app is open, including in the tray, so there is no service to set up.
+Apps you have not assigned are left alone. Closing ColdSteel restores the
+volumes it changed.
 
-To try a development build, install the MSVC Rust toolchain on Windows or the
-Rust toolchain and Xcode command line tools on macOS:
+These builds compile and pass their tests on both systems in CI. Per-app volume
+still needs testing on real hardware, so please report what you find.
+
+**Windows:** run the installer. It installs for your user only and needs no
+administrator rights. The installer is not code signed, so SmartScreen may warn
+you; check the file's signature as described in [Verify a release](#verify-a-release).
+
+**macOS:** open the DMG and drag ColdSteel to Applications. The app is not
+notarized, so macOS blocks the first launch: allow it under System Settings >
+Privacy & Security. The first time you turn an app down, macOS asks for
+permission to record system audio. ColdSteel needs it to change one app's
+volume, and does not save or send the audio.
+
+To build from source, install the MSVC Rust toolchain on Windows or the Rust
+toolchain and Xcode command line tools on macOS:
 
 ```bash
 cargo build --release --locked --bin coldsteel
@@ -261,7 +279,7 @@ reverse engineering and have not all been rechecked on real hardware.
 ColdSteel clamps values before sending them.
 
 **Does it use the network?** ColdSteel contacts GitHub only when you use the
-update controls or run `coldsteel update`. Downloads are checked against the
+update controls or run `coldsteel update check` or `install`. Downloads are checked against the
 release's SHA-256 file and its Minisign signature using the embedded public
 key; a release without a valid signature is not installed.
 

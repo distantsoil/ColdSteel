@@ -1,0 +1,17 @@
+ColdSteel working log. Append only; newest entry last.
+
+2026-12-24  Windows and macOS port, phase 1
+- Branch claude/zealous-bohr-7k9jtg. Audit: docs/simplification-audit.md.
+- Design: src/native/{linux,windows,macos}.rs export the same functions. The
+  MixerDaemon loop is shared; only the "graph" differs (PipeWire vs AppMixer).
+- Windows/macOS cannot create virtual outputs without a signed driver, so apps
+  are assigned to channels and get per-app volume. No EQ or spatial there.
+- The GUI hosts the mixer on Windows/macOS; mixer.lock still allows only one.
+- Lesson: parallel cargo runs for different targets need separate target dirs
+  or they block on one lock.
+- Lesson: `cargo check` works from Linux for x86_64-pc-windows-gnu and
+  aarch64-apple-darwin. Linking and running only happen in CI.
+- Lesson: agent worktrees live in .claude/worktrees; never `git add -A` without
+  excluding them (committed once as gitlinks, removed in the next commit).
+- Lesson: headless GUI screenshots need xvfb, libxkbcommon-x11-0 and
+  mesa-vulkan-drivers.
