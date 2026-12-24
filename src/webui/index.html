@@ -460,6 +460,36 @@ function addStepper(input, step, name) {
   wrap.append(button(-1, "\u2212", "Lower"), input, button(1, "+", "Raise"));
 }
 
+// Follow the finger: one request at a time, always with the newest level.
+function liveFader(input, ch) {
+  let from = null, wanted = null, sending = null, sent = false;
+  const pump = async () => {
+    while (wanted !== null) {
+      const percent = wanted;
+      wanted = null;
+      sent = true;
+      try { await api("/api/mixer", { channel: ch, percent, live: true }); } catch (err) { wanted = null; }
+    }
+    sending = null;
+  };
+  const finish = async () => {
+    const body = { channel: ch, percent: Number(input.value) };
+    if (from !== null) body.from = from;
+    from = wanted = null;
+    sent = false;
+    await sending;
+    send("/api/mixer", body);
+  };
+  input.addEventListener("pointerdown", () => { from = Number(input.value); sent = false; });
+  input.addEventListener("input", () => {
+    if (!dragging || !dragging.moved) return;
+    wanted = Number(input.value);
+    sending = sending || pump();
+  });
+  input.addEventListener("change", finish);
+  input.addEventListener("undo", () => { if (sent) finish(); else from = null; });
+}
+
 function buildStaticControls() {
   // Auto-off options come from the server state; seed with defaults until then.
   const auto = $("#autoOff");
@@ -504,7 +534,7 @@ function buildStaticControls() {
       mute.setAttribute("aria-label", "Mute " + faders[ch]);
       mute.addEventListener("click", () => send("/api/mixer", { channel: ch, mute: mute.getAttribute("aria-pressed") !== "true" }));
       input.addEventListener("input", () => { pct.textContent = input.value + "%"; });
-      input.addEventListener("change", () => send("/api/mixer", { channel: ch, percent: Number(input.value) }));
+      liveFader(input, ch);
       row.append(label, input, pct, mute, dot); channels.appendChild(row);
       addStepper(input, 5, faders[ch] + " volume");
     });
@@ -542,7 +572,9 @@ function showTab(name) {
 function wireEvents() {
   document.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.go)));
   showTab(localStorage.getItem("tab"));
-  document.addEventListener("pointerdown", (e) => { if (e.target.matches("input[type=range]")) { hold(e.target); dragging = { value: e.target.value, eqDirty }; scrolled = false; } });
+  document.addEventListener("pointerdown", (e) => { if (e.target.matches("input[type=range]")) { hold(e.target); dragging = { value: e.target.value, eqDirty, x: e.clientX, moved: e.pointerType === "mouse" }; scrolled = false; } });
+  // A touch may turn into a page scroll, so wait for sideways movement.
+  document.addEventListener("pointermove", (e) => { if (dragging && Math.abs(e.clientX - dragging.x) > 8) dragging.moved = true; }, true);
   document.addEventListener("pointerup", () => { if (dragging) release(); dragging = null; });
   // The swipe became a page scroll: undo the jump the browser made on touch
   // and drop the change event that follows.
@@ -553,6 +585,7 @@ function wireEvents() {
     scrolled = true;
     held.value = before.value;
     held.dispatchEvent(new Event("input", { bubbles: true }));
+    held.dispatchEvent(new Event("undo"));
     eqDirty = before.eqDirty;
     setTimeout(() => { scrolled = false; }, 100);
     release();
@@ -876,7 +909,7 @@ async function refresh(forceSync) {
 buildStaticControls();
 wireEvents();
 refresh(true);
-setInterval(() => refresh(false), 1500);
+setInterval(() => { if (!dragging) refresh(false); }, 1500);
 </script>
 </body>
 </html>

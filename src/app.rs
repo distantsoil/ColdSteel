@@ -374,6 +374,13 @@ impl App {
         mixer::set_default_source(source).map_err(AppError::Unavailable)
     }
 
+    /// The output the mixer plays into.
+    pub fn output_sink(&self) -> Option<String> {
+        load_mixer_state(&self.state_path)
+            .target
+            .or_else(|| mixer::detect_output_sink().ok().flatten())
+    }
+
     pub fn set_sink_volume(&self, sink: &str, percent: u8) -> Result<(), AppError> {
         if percent > 100 {
             return Err(AppError::InvalidInput("volume must be 0..100".into()));

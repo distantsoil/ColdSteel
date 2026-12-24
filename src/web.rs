@@ -78,15 +78,14 @@ impl WebApp {
             app.set_channel_volume(name, percent)?;
             return Ok(());
         }
-        let info = app.mixer_snapshot().info;
+        // Look up only the device needed: this runs many times during a drag.
         if name == "master" {
-            let sink = info
-                .and_then(|i| i.target)
+            let sink = app
+                .output_sink()
                 .ok_or_else(|| WebError::BadRequest("no audio output was found".into()))?;
             app.set_sink_volume(&sink, percent as u8)?;
         } else {
-            let source = info
-                .and_then(|i| i.mic_source)
+            let source = mixer::mixer_mic_source()
                 .ok_or_else(|| WebError::BadRequest("no microphone was found".into()))?;
             app.set_source_volume(&source, percent as u8)?;
         }
@@ -483,7 +482,15 @@ fn apply_mixer(app: &WebApp, data: &Value) -> Result<(), WebError> {
             .as_str()
             .ok_or_else(|| WebError::BadRequest("channel must be a string".into()))?;
         let percent = int_field(obj, "percent", 0, 100).map_err(WebError::BadRequest)? as i32;
-        return app.set_fader(channel, percent);
+        app.set_fader(channel, percent)?;
+        // A drag down to 0 passes 1% on the way, so unmute to where it began.
+        if percent == 0 && obj.contains_key("from") {
+            let from = int_field(obj, "from", 0, 100).map_err(WebError::BadRequest)? as i32;
+            if let Some(name) = FADERS.into_iter().find(|name| *name == channel && from > 0) {
+                app.levels.lock().unwrap_or_else(|e| e.into_inner()).insert(name, from);
+            }
+        }
+        return Ok(());
     }
     if obj.contains_key("mute") {
         let name = obj.get("channel").and_then(Value::as_str).unwrap_or_default();
@@ -891,6 +898,8 @@ fn handle_request(app: &WebApp, access: Option<&Access>, mut request: Request, p
         }
     };
     match result {
+        // Collecting the state is slow, and a fader being dragged does not need it.
+        Ok(()) if data["live"] == true => send_json(request, 200, &json!({})),
         Ok(()) => send_json(request, 200, &app.state()),
         Err(e) => send_json(request, e.status(), &json!({"error": e.message()})),
     }
@@ -1342,6 +1351,16 @@ mod tests {
         assert_eq!(level(), Some(35));
         assert!(post(json!({"channel": "nope", "mute": true})).is_err());
         assert!(post(json!({"channel": "game", "mute": 1})).is_err());
+
+        // Dragged to 0 in small steps, with another device reading the state.
+        for percent in [35, 12, 1] {
+            post(json!({"channel": "game", "percent": percent, "live": true})).unwrap();
+            app.state();
+        }
+        post(json!({"channel": "game", "percent": 0, "from": 35})).unwrap();
+        app.state();
+        post(json!({"channel": "game", "mute": false})).unwrap();
+        assert_eq!(level(), Some(35));
 
         // Muted before the panel started: come back at a moderate level.
         post(json!({"channel": "game", "percent": 0})).unwrap();

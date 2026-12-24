@@ -56,3 +56,9 @@ ColdSteel working log. Append only; newest entry last.
   element lists its tabs. Mouse-driven desktops keep the full page.
 - Mute sets a fader to 0, like the app. The server keeps the last level so any
   device can unmute; if it never saw one, it restores 50%, not 100%.
+
+2026-12-24  Live faders in the web panel
+- Drags post {"live": true}, which skips the slow state reply. One request is in
+  flight at a time and only the newest level is sent next.
+- The final post carries "from" (level when the drag began); otherwise unmuting
+  after a drag to 0 would restore 1%.
