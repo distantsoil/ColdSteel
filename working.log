@@ -62,3 +62,5 @@ ColdSteel working log. Append only; newest entry last.
   flight at a time and only the newest level is sent next.
 - The final post carries "from" (level when the drag began); otherwise unmuting
   after a drag to 0 would restore 1%.
+- Windows CI: two `Instant::now()` calls can be equal, so an expiry check must
+  treat "exactly now" as expired everywhere.

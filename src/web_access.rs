@@ -108,7 +108,11 @@ impl Access {
     pub fn pairing(&self) -> Option<(String, Duration)> {
         let inner = self.lock();
         let code = inner.code.as_ref()?;
-        let left = code.expires.checked_duration_since(Instant::now())?;
+        // `pair` refuses a code at the instant it expires, so do not show it then.
+        let left = code.expires.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
         Some((code.digits.clone(), left))
     }
 
