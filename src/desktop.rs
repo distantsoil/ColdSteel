@@ -150,7 +150,7 @@ pub fn autostart_entry(exe: &Path) -> String {
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub fn windows_autostart_entry(exe: &Path) -> String {
     // HKCU Run value; reg.exe is Unicode-aware so non-ASCII install paths work.
-    format!("\"{}\" gui", exe.to_string_lossy())
+    format!("\"{}\" gui --tray", exe.to_string_lossy())
 }
 
 fn xml_escape(text: &str) -> String {
@@ -168,7 +168,7 @@ pub fn macos_autostart_entry(exe: &Path) -> String {
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
 <plist version=\"1.0\">\n<dict>\n\
   <key>Label</key><string>com.coldsteel.app</string>\n\
-  <key>ProgramArguments</key>\n  <array>\n    <string>{exe}</string>\n    <string>gui</string>\n  </array>\n\
+  <key>ProgramArguments</key>\n  <array>\n    <string>{exe}</string>\n    <string>gui</string>\n    <string>--tray</string>\n  </array>\n\
   <key>RunAtLoad</key><true/>\n\
 </dict>\n</plist>\n"
     )
@@ -336,11 +336,11 @@ mod tests {
         let win = windows_autostart_entry(Path::new(r"C:\Program Files\Cold Steel\coldsteel.exe"));
         assert_eq!(
             win,
-            r#""C:\Program Files\Cold Steel\coldsteel.exe" gui"#
+            r#""C:\Program Files\Cold Steel\coldsteel.exe" gui --tray"#
         );
         let mac = macos_autostart_entry(Path::new("/Applications/Cold & Steel/coldsteel"));
         assert!(mac.contains("<string>/Applications/Cold &amp; Steel/coldsteel</string>"));
-        assert!(mac.contains("<string>gui</string>"));
+        assert!(mac.contains("<string>gui</string>\n    <string>--tray</string>"));
         assert!(mac.contains("<key>RunAtLoad</key><true/>"));
     }
 
