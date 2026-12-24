@@ -50,3 +50,9 @@ ColdSteel working log. Append only; newest entry last.
   run on their own threads. On Windows its drop cannot wake a 0.0.0.0 listener;
   WebPanel connects to loopback itself.
 - To test LAN access in a container: `unshare -n` with a 192.168 address on lo.
+
+2026-12-24  Web panel tabs and mute
+- Tabs show at 900 px and below or on touch-first devices; `data-in` on an
+  element lists its tabs. Mouse-driven desktops keep the full page.
+- Mute sets a fader to 0, like the app. The server keeps the last level so any
+  device can unmute; if it never saw one, it restores 50%, not 100%.

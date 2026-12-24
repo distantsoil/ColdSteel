@@ -111,6 +111,9 @@ large controls for touchscreens. It is off by default. Turn it on in
 **Settings > Desktop > Web panel**, or run `coldsteel serve --open` without the
 desktop app. By default only the same computer can open it.
 
+Phones and tablets show it as tabs. **Live** holds only the battery levels and
+the mixer, with a mute button for the output, each channel and the microphone.
+
 To use it from a phone or tablet, also turn on **Allow paired phones and
 tablets on this network**, choose **Pair a device**, then open the address shown
 and enter the code. Each code pairs one device and expires after 5 minutes.

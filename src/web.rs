@@ -3,6 +3,7 @@
 //! This computer needs no login. Other devices are served only when the app
 //! allows them, only from private addresses, and only once paired.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
@@ -13,7 +14,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::app::{App, AppError};
+use crate::app::{App, AppError, MixerSnapshot};
 use crate::config::CHANNELS;
 use crate::mixer;
 use crate::profiles;
@@ -24,6 +25,9 @@ const INDEX_HTML: &str = include_str!("webui/index.html");
 const PAIR_HTML: &str = include_str!("webui/pair.html");
 const ICON_PNG: &[u8] = include_bytes!("../assets/linux/coldsteel-128.png");
 const ICON_ICO: &[u8] = include_bytes!("../assets/windows/coldsteel.ico");
+const FADERS: [&str; 6] = ["master", "game", "chat", "media", "aux", "mic"];
+/// Unmute level when a fader has been at 0 since before the panel started.
+const UNKNOWN_LEVEL: i32 = 50;
 const MAX_BODY: usize = 1_000_000;
 /// tiny_http allocates whatever is left of a body to skip it, so a request that
 /// claims more than this is abandoned instead of answered.
@@ -34,12 +38,15 @@ const COOKIE_SECONDS: u32 = 400 * 24 * 60 * 60;
 
 pub struct WebApp {
     app: Mutex<App>,
+    /// Last level above 0 of each fader, for unmuting from any device.
+    levels: Mutex<HashMap<&'static str, i32>>,
 }
 
 impl WebApp {
     pub fn new() -> Self {
         Self {
             app: Mutex::new(App::new()),
+            levels: Mutex::default(),
         }
     }
 
@@ -47,6 +54,7 @@ impl WebApp {
     pub fn with_paths(state_path: PathBuf, profiles_dir: PathBuf) -> Self {
         Self {
             app: Mutex::new(App::with_paths(state_path, profiles_dir)),
+            levels: Mutex::default(),
         }
     }
 
@@ -54,8 +62,54 @@ impl WebApp {
         self.app.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn remember_levels(&self, mixer: &MixerSnapshot) {
+        let mut levels = self.levels.lock().unwrap_or_else(|e| e.into_inner());
+        for name in FADERS {
+            if let Some(level) = fader_level(mixer, name).filter(|level| *level > 0) {
+                levels.insert(name, level);
+            }
+        }
+    }
+
+    /// Set a mixer channel, the output ("master") or the microphone ("mic").
+    fn set_fader(&self, name: &str, percent: i32) -> Result<(), WebError> {
+        let app = self.lock_app();
+        if name != "master" && name != "mic" {
+            app.set_channel_volume(name, percent)?;
+            return Ok(());
+        }
+        let info = app.mixer_snapshot().info;
+        if name == "master" {
+            let sink = info
+                .and_then(|i| i.target)
+                .ok_or_else(|| WebError::BadRequest("no audio output was found".into()))?;
+            app.set_sink_volume(&sink, percent as u8)?;
+        } else {
+            let source = info
+                .and_then(|i| i.mic_source)
+                .ok_or_else(|| WebError::BadRequest("no microphone was found".into()))?;
+            app.set_source_volume(&source, percent as u8)?;
+        }
+        Ok(())
+    }
+
+    /// Muting sets a fader to 0, as in the app; unmuting restores its last level.
+    fn set_mute(&self, name: &str, mute: bool) -> Result<(), WebError> {
+        let mixer = self.lock_app().mixer_snapshot();
+        self.remember_levels(&mixer);
+        if mute {
+            return self.set_fader(name, 0);
+        }
+        if fader_level(&mixer, name).is_some_and(|level| level > 0) {
+            return Ok(());
+        }
+        let level = self.levels.lock().unwrap_or_else(|e| e.into_inner()).get(name).copied();
+        self.set_fader(name, level.unwrap_or(UNKNOWN_LEVEL))
+    }
+
     pub fn state(&self) -> Value {
         let snap = self.lock_app().snapshot();
+        self.remember_levels(&snap.mixer);
         let device = match snap.device.status {
             Some(status) => json!({
                 "connected": true,
@@ -83,6 +137,7 @@ impl WebApp {
             "sinks_running": {},
             "effective_target": null,
             "output_volume": null,
+            "mic_volume": null,
             "default_sink": null,
         });
         if let Some(info) = snap.mixer.info {
@@ -90,6 +145,7 @@ impl WebApp {
             mix["sinks_running"] = json!(info.sinks);
             mix["effective_target"] = json!(info.target);
             mix["output_volume"] = json!(info.target_volume);
+            mix["mic_volume"] = json!(info.mic_source.and(info.mic_volume));
             mix["default_sink"] = json!(info.default_sink);
         }
         let profile_list: Vec<Value> = snap
@@ -427,8 +483,12 @@ fn apply_mixer(app: &WebApp, data: &Value) -> Result<(), WebError> {
             .as_str()
             .ok_or_else(|| WebError::BadRequest("channel must be a string".into()))?;
         let percent = int_field(obj, "percent", 0, 100).map_err(WebError::BadRequest)? as i32;
-        app.lock_app().set_channel_volume(channel, percent)?;
-        return Ok(());
+        return app.set_fader(channel, percent);
+    }
+    if obj.contains_key("mute") {
+        let name = obj.get("channel").and_then(Value::as_str).unwrap_or_default();
+        let mute = bool_field(obj, "mute").map_err(WebError::BadRequest)?;
+        return app.set_mute(name, mute);
     }
     if obj.contains_key("balance") {
         let balance =
@@ -639,6 +699,15 @@ fn origin_allowed(origin: &str, host: &str) -> bool {
         .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
         .unwrap_or("");
     !origin_host.is_empty() && origin_host == host
+}
+
+fn fader_level(mixer: &MixerSnapshot, name: &str) -> Option<i32> {
+    let info = mixer.info.as_ref();
+    match name {
+        "master" => info?.target_volume.map(i32::from),
+        "mic" => info?.mic_volume.map(i32::from),
+        _ => mixer.state.channels.get(name),
+    }
 }
 
 /// Name and port of a `Host` header; the port is 80 when left out.
@@ -1254,6 +1323,31 @@ mod tests {
             TcpStream::connect(("127.0.0.1", port)).is_err()
         });
         assert!(gone, "the listener is still running");
+    }
+
+    #[test]
+    fn unmuting_restores_the_last_level() {
+        let dir = temp_dir("mute");
+        let app = WebApp::with_paths(dir.join("mixer.json"), dir.join("profiles"));
+        let level = || app.lock_app().mixer_snapshot().state.channels.get("game");
+        let post = |body: Value| apply_mixer(&app, &body);
+        post(json!({"channel": "game", "percent": 35})).unwrap();
+        post(json!({"channel": "game", "mute": true})).unwrap();
+        // A second device muting again must not lose the level.
+        post(json!({"channel": "game", "mute": true})).unwrap();
+        assert_eq!(level(), Some(0));
+        post(json!({"channel": "game", "mute": false})).unwrap();
+        assert_eq!(level(), Some(35));
+        post(json!({"channel": "game", "mute": false})).unwrap();
+        assert_eq!(level(), Some(35));
+        assert!(post(json!({"channel": "nope", "mute": true})).is_err());
+        assert!(post(json!({"channel": "game", "mute": 1})).is_err());
+
+        // Muted before the panel started: come back at a moderate level.
+        post(json!({"channel": "game", "percent": 0})).unwrap();
+        let app = WebApp::with_paths(dir.join("mixer.json"), dir.join("profiles"));
+        apply_mixer(&app, &json!({"channel": "game", "mute": false})).unwrap();
+        assert_eq!(app.lock_app().mixer_snapshot().state.channels.get("game"), Some(50));
     }
 
     /// Send one request as if from `peer` and return the raw response.

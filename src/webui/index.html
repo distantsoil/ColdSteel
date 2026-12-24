@@ -100,9 +100,13 @@
   .eq-toolbar select { width: auto; min-width: 210px; }
 
   .mixer-layout { display: grid; grid-template-columns: 1.25fr .75fr; gap: 22px; }
-  .channel { display: grid; grid-template-columns: 58px 1fr 48px 12px; align-items: center; gap: 10px; padding: 7px 0; }
+  .channel { display: grid; grid-template-columns: 58px 1fr 48px 84px 12px; align-items: center; gap: 10px; padding: 7px 0; }
   .channel label { text-transform: capitalize; color: #c8d3e0; }
   .channel .pct { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .mute { padding: 0; }
+  .mute.on { background: #4a1717; border-color: var(--bad); color: #ffd5d5; }
+  .low { color: var(--bad); }
+  .tabs, .tabs-only { display: none; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: #334255; }
   .dot.on { background: var(--good); box-shadow: 0 0 8px rgba(71,209,138,.6); }
   .balance { padding-top: 8px; border-top: 1px solid #1a2331; margin-top: 8px; }
@@ -123,7 +127,8 @@
   .profile-form input[type=file] { margin-top: 8px; width: 100%; min-height: 46px; color: var(--muted); }
   .profile-form input[type=file]::file-selector-button { font: inherit; min-height: 44px; margin-right: 12px; padding: 8px 14px; color: var(--text); background: #1a2433; border: 1px solid #2b3a4d; border-radius: 10px; }
   .tiny { font-size: 12px; color: var(--muted); line-height: 1.5; }
-  .notice { color: var(--warn); font-size: 12px; min-height: 18px; margin-top: 6px; }
+  .notice { color: var(--warn); font-size: 12px; margin-top: 6px; }
+  .notice:empty, #micNote:empty { display: none; }
 
   .oled-controls { display: grid; grid-template-columns: 1fr 130px; gap: 10px; }
   .oled-actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
@@ -138,6 +143,21 @@
     .span-2 { grid-column: auto; }
     .mixer-layout { grid-template-columns: 1fr; }
   }
+  /* Phones and tablets show one tab at a time; data-in lists the tabs a part belongs to. */
+  @media (max-width: 900px), (pointer: coarse) {
+    body[data-tab=live] [data-in]:not([data-in~=live]),
+    body[data-tab=headset] [data-in]:not([data-in~=headset]),
+    body[data-tab=eq] [data-in]:not([data-in~=eq]),
+    body[data-tab=setup] [data-in]:not([data-in~=setup]) { display: none !important; }
+    .tabs-only { display: inline; }
+    .mixer-layout.split { grid-template-columns: 1fr; }
+    main { padding-bottom: 88px; }
+    .about { padding-bottom: 88px; margin-top: -60px; }
+    .tabs { position: fixed; inset: auto 0 0; z-index: 1; display: flex; justify-content: center; gap: 6px; padding: 6px 8px; background: #0d131d; border-top: 1px solid var(--line); }
+    .tabs button { flex: 1; max-width: 200px; min-height: 50px; padding: 0; background: transparent; border-color: transparent; color: var(--muted); }
+    .tabs button[aria-current=page] { background: #3a2e14; border-color: var(--accent); color: #ffdb96; }
+    .toast { bottom: 76px; }
+  }
   @media (max-width: 600px) {
     header { flex-wrap: wrap; padding: 16px 12px 4px; }
     main { padding: 12px 12px 32px; gap: 12px; }
@@ -145,8 +165,19 @@
     .card-head { flex-wrap: wrap; }
     .segmented button { padding: 10px 4px; }
     /* Name and value share a line; the slider gets the full width below. */
-    .form-row, .channel { grid-template-columns: 1fr auto auto; gap: 2px 10px; }
-    .form-row .stepper, .form-row select, .channel .stepper { grid-column: 1 / -1; grid-row: 2; }
+    .form-row { grid-template-columns: 1fr auto auto; gap: 2px 10px; }
+    .form-row .stepper, .form-row select { grid-column: 1 / -1; grid-row: 2; }
+    .channel { grid-template-columns: 62px 1fr auto 8px; gap: 0 8px; padding: 3px 0; }
+    .channel label { grid-column: 1 / 3; }
+    .channel .mute { grid-column: 1; grid-row: 2; }
+    .channel .stepper { grid-column: 2 / -1; grid-row: 2; grid-template-columns: 44px minmax(0, 1fr) 44px; gap: 6px; }
+    /* Live fits one screen, so its header is only the connection and batteries. */
+    body[data-tab=live] :is(.brand, #version) { display: none; }
+    body[data-tab=live] .top-status { flex: 1; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; }
+    body[data-tab=live] header { padding-top: 10px; }
+    body[data-tab=live] .card { padding-top: 12px; }
+    body[data-tab=live] .card-head { margin-bottom: 4px; }
+    main { padding-bottom: 76px; }
     .eq-toolbar, .eq-toolbar select, .eq-toolbar button { width: 100%; }
     .eq-bands { grid-template-columns: 1fr; }
     .band { display: grid; grid-template-columns: 34px 1fr 44px; padding: 2px 12px; }
@@ -158,11 +189,11 @@
     .oled-actions button, .target-box .row button { flex: 1 1 auto; }
     .profile-row { flex-direction: column; align-items: stretch; }
     .profile-actions button { flex: 1; }
-    .toast { left: 12px; right: 12px; bottom: 12px; max-width: none; }
+    .toast { left: 12px; right: 12px; bottom: 72px; max-width: none; }
   }
 </style>
 </head>
-<body>
+<body data-tab="live">
 <header>
   <div class="brand">
     <img class="logo" src="/icon.png" width="42" height="42" alt="ColdSteel">
@@ -173,12 +204,13 @@
   </div>
   <div class="top-status">
     <span id="connPill" class="pill">Checking base station</span>
+    <span class="tabs-only" data-in="live">Headset <b id="liveHeadset">--</b> &nbsp; Spare <b id="liveSpare">--</b></span>
     <span id="version" class="muted"></span>
   </div>
 </header>
 
 <main>
-  <section class="card">
+  <section class="card" data-in="headset">
     <div class="card-head"><h2>Batteries</h2><span class="tiny" id="deviceName">Arctis Nova Pro Wireless</span></div>
     <div class="battery-row"><span class="battery-state">Headset battery</span><span class="battery-value" id="headsetPct">--</span></div>
     <div class="battery-row"><span class="battery-state">Headset state</span><span class="battery-state" id="headsetState">--</span></div>
@@ -188,7 +220,7 @@
     <div class="bar spare"><span id="spareBar"></span></div>
   </section>
 
-  <section class="card">
+  <section class="card" data-in="headset">
     <div class="card-head"><h2>Noise control</h2></div>
     <div class="segmented">
       <button data-anc="off" data-device-control>Off</button>
@@ -198,7 +230,7 @@
     <p class="sub">Changes apply to the headset immediately. The headset button and base station stay in sync.</p>
   </section>
 
-  <section class="card">
+  <section class="card" data-in="headset">
     <div class="card-head"><h2>Headset &amp; base station</h2></div>
     <div class="form-row">
       <label for="brightness">LED brightness</label>
@@ -227,7 +259,7 @@
     <p class="sub" id="dialToggleNote">Sidetone and mic gain are read back from the headset; brightness and auto-off from the base station. ChatMix dial reporting and base-station icon state are write-only and not read back.</p>
   </section>
 
-  <section class="card">
+  <section class="card" data-in="headset">
     <div class="card-head"><h2>Base-station OLED</h2></div>
     <div class="oled-controls">
       <input id="oledText" type="text" maxlength="120" value="COLDSTEEL" placeholder="Text for the 128x64 screen" data-device-control>
@@ -248,7 +280,7 @@
     <p class="sub oled-hint">Uppercase 5x7 font, auto-wrapped at 128 px. Text, scale and invert are write-only and not read back. CLI equivalent: <code>coldsteel display text "COLDSTEEL" --scale 2</code>.</p>
   </section>
 
-  <section class="card span-2">
+  <section class="card span-2" data-in="eq">
     <div class="card-head">
       <h2>Equalizer</h2>
       <div class="eq-toolbar">
@@ -260,16 +292,16 @@
     <p class="sub">Custom bands are -10..+10 dB in 0.5 dB steps. Applying custom bands writes them to the headset and selects custom preset 4; the preset dropdown sets only the preset. Presets and bands are read back from the headset.</p>
   </section>
 
-  <section class="card span-2">
+  <section class="card span-2" data-in="live setup">
     <div class="card-head">
       <h2>Mixer</h2>
       <span id="mixPill" class="pill">Checking mixer</span>
     </div>
-    <div class="mixer-layout">
+    <div class="mixer-layout split">
       <div>
-        <div id="channels"></div>
-        <div class="inline-checks" id="spatialToggles" data-pipewire></div>
-        <div class="balance">
+        <div id="channels" data-in="live"></div>
+        <div class="inline-checks" id="spatialToggles" data-pipewire data-in="setup"></div>
+        <div class="balance" data-in="setup">
           <div class="form-row" style="border-bottom:0; padding-bottom:0">
             <label for="balance">Balance</label>
             <input id="balance" type="range" min="-100" max="100" step="1" value="0">
@@ -277,12 +309,13 @@
           </div>
           <div class="balance-labels"><span>Game</span><span>Chat</span></div>
         </div>
+        <p class="tiny" id="micNote" data-in="live"></p>
         <div class="notice" id="mixNote"></div>
       </div>
-      <div class="target-box">
+      <div class="target-box" data-in="setup">
         <h3>Dial</h3>
         <select id="dialMode">
-          <option value="chatmix">ChatMix + volume (dial button toggles)</option>
+          <option value="chatmix">ChatMix and volume</option>
           <option value="volume">Output volume only</option>
         </select>
         <p class="tiny" style="margin-top:8px">ChatMix mode enables base-station ChatMix/base-station icon reporting: the dial button toggles the display between ChatMix and volume. Both are handled live — ChatMix adjusts Game/Chat levels, volume sets the selected output sink. Volume-only disables ChatMix and maps the dial only to the sink. Useful when a 3.5 mm line-out feeds monitors.</p>
@@ -303,7 +336,7 @@
     </div>
   </section>
 
-  <section class="card span-2">
+  <section class="card span-2" data-in="setup">
     <div class="card-head">
       <h2>Profiles</h2>
       <span class="tiny" id="profileCount"></span>
@@ -326,18 +359,26 @@
     </div>
   </section>
 </main>
-<p class="about">
+<p class="about" data-in="setup">
   ColdSteel is MIT licensed and free to use. Support is optional.
   <a href="https://github.com/distantsoil/ColdSteel">GitHub</a>
   · <a href="https://ko-fi.com/distantsoil">Ko-fi</a>
   · <a href="https://donate.stripe.com/00wfZg3Hhgk3bV5eFw3Je00">Stripe</a>
 </p>
 
+<nav class="tabs" aria-label="Sections">
+  <button data-go="live">Live</button>
+  <button data-go="headset">Headset</button>
+  <button data-go="eq">EQ</button>
+  <button data-go="setup">Setup</button>
+</nav>
+
 <div id="toast" class="toast"></div>
 
 <script>
 const $ = (sel) => document.querySelector(sel);
 const channelNames = ["game", "chat", "media", "aux"];
+const faders = { master: "Master", game: "Game", chat: "Chat", media: "Media", aux: "Aux", mic: "Mic" };
 let toastTimer = null;
 let lastConnected = null;
 let lastMixAvailable = null;
@@ -451,18 +492,21 @@ function buildStaticControls() {
   }
   const channels = $("#channels");
   if (channels.children.length === 0) {
-    const labels = { game: "Game", chat: "Chat", media: "Media", aux: "Aux" };
-    channelNames.forEach((ch) => {
+    Object.keys(faders).forEach((ch) => {
       const row = document.createElement("div"); row.className = "channel";
-      const label = document.createElement("label"); label.htmlFor = "ch-" + ch; label.textContent = labels[ch];
+      const label = document.createElement("label"); label.htmlFor = "ch-" + ch; label.textContent = faders[ch];
       const input = document.createElement("input");
       input.type = "range"; input.min = "0"; input.max = "100"; input.step = "1"; input.value = "100"; input.id = "ch-" + ch;
       const pct = document.createElement("span"); pct.className = "pct"; pct.id = "chVal-" + ch; pct.textContent = "100%";
-      const dot = document.createElement("span"); dot.className = "dot"; dot.id = "dot-" + ch; dot.title = "Mixer sink running";
+      const dot = document.createElement("span"); dot.id = "dot-" + ch;
+      if (channelNames.includes(ch)) { dot.className = "dot"; dot.title = "Mixer sink running"; }
+      const mute = document.createElement("button"); mute.className = "mute"; mute.id = "mute-" + ch; mute.textContent = "Mute";
+      mute.setAttribute("aria-label", "Mute " + faders[ch]);
+      mute.addEventListener("click", () => send("/api/mixer", { channel: ch, mute: mute.getAttribute("aria-pressed") !== "true" }));
       input.addEventListener("input", () => { pct.textContent = input.value + "%"; });
       input.addEventListener("change", () => send("/api/mixer", { channel: ch, percent: Number(input.value) }));
-      row.append(label, input, pct, dot); channels.appendChild(row);
-      addStepper(input, 5, labels[ch] + " volume");
+      row.append(label, input, pct, mute, dot); channels.appendChild(row);
+      addStepper(input, 5, faders[ch] + " volume");
     });
   }
   const spatialToggles = $("#spatialToggles");
@@ -485,7 +529,19 @@ function buildStaticControls() {
   target.addEventListener("change", () => send("/api/mixer", { target: target.value }));
 }
 
+function showTab(name) {
+  if (!document.querySelector('[data-go="' + name + '"]')) name = "live";
+  document.body.dataset.tab = name;
+  document.querySelectorAll("[data-go]").forEach((b) => {
+    if (b.dataset.go === name) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+  });
+  localStorage.setItem("tab", name);
+  window.scrollTo(0, 0);
+}
+
 function wireEvents() {
+  document.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.go)));
+  showTab(localStorage.getItem("tab"));
   document.addEventListener("pointerdown", (e) => { if (e.target.matches("input[type=range]")) { hold(e.target); dragging = { value: e.target.value, eqDirty }; scrolled = false; } });
   document.addEventListener("pointerup", () => { if (dragging) release(); dragging = null; });
   // The swipe became a page scroll: undo the jump the browser made on touch
@@ -633,6 +689,16 @@ function render(data, forceSync) {
     setText("#brightnessVal", "--");
   }
 
+  const live = (sel, battery, on) => {
+    const el = $(sel);
+    el.textContent = on ? battery.percent + "%" + (battery.charging ? " charging" : "") : "--";
+    el.className = on && battery.percent <= 20 && !battery.charging ? "low" : "";
+  };
+  const st = online ? dev.status : null;
+  live("#liveHeadset", st && st.headset, !!st && st.headset.online);
+  live("#liveSpare", st && st.spare, !!st && st.spare.present);
+  setText("#micNote", st && st.mic_muted ? "The headset's own mute button is on, so its microphone is silent." : "");
+
   const mix = data.mixer;
   const mixPill = $("#mixPill");
   if (mix.running) { mixPill.textContent = "Mixer running"; mixPill.className = "pill ok"; }
@@ -657,13 +723,22 @@ function render(data, forceSync) {
   lastMixAvailable = mix.available;
 
   const channels = mix.state.channels;
-  channelNames.forEach((ch) => {
+  const levels = { ...channels, master: mix.effective_target ? mix.output_volume : null, mic: mix.mic_volume };
+  Object.keys(faders).forEach((ch) => {
     const input = $("#ch-" + ch);
-    const value = Math.round(channels[ch]);
+    const missing = levels[ch] === null || levels[ch] === undefined;
+    const value = missing ? 0 : Math.round(levels[ch]);
+    input.closest(".channel").querySelectorAll("input, button").forEach((el) => { el.disabled = missing; });
+    const muted = !missing && value === 0;
+    const mute = $("#mute-" + ch);
+    mute.textContent = muted ? "Muted" : "Mute";
+    mute.classList.toggle("on", muted);
+    mute.setAttribute("aria-pressed", String(muted));
     if (!busy(input, mixSync)) {
       input.value = String(value);
-      setText("#chVal-" + ch, value + "%");
+      setText("#chVal-" + ch, missing ? "--" : value + "%");
     }
+    if (!channelNames.includes(ch)) return;
     const dot = $("#dot-" + ch);
     dot.classList.toggle("on", !!(mix.sinks_running && mix.sinks_running[ch]));
   });
