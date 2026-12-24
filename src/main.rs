@@ -833,7 +833,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     .or(mixer::detect_output_sink()?);
                 let sinks = mixer::selectable_sinks()?;
                 if sinks.is_empty() {
-                    return Err("pactl found no output sinks; is PipeWire running?".into());
+                    return Err(mixer::NO_OUTPUTS.into());
                 }
                 for name in sinks {
                     println!("{} {name}", if Some(&name) == selected.as_ref() { "*" } else { " " });

@@ -202,17 +202,6 @@ impl App {
 
     pub fn mixer_snapshot(&self) -> MixerSnapshot {
         let state = load_mixer_state(&self.state_path);
-        #[cfg(not(target_os = "linux"))]
-        {
-            return MixerSnapshot {
-                available: false,
-                error: Some("The PipeWire audio mixer is only available on Linux.".into()),
-                state,
-                info: None,
-                sinks: Vec::new(),
-            };
-        }
-        #[cfg(target_os = "linux")]
         match mixer::check_state() {
             Ok(info) => MixerSnapshot {
                 available: true,
@@ -263,7 +252,7 @@ impl App {
         let available = mixer::selectable_sinks().map_err(AppError::Unavailable)?;
         if available.is_empty() {
             return Err(AppError::Unavailable(
-                "pactl found no output sinks; is PipeWire running?".into(),
+                mixer::NO_OUTPUTS.into(),
             ));
         }
         if !available.iter().any(|s| s == sink) {
@@ -296,6 +285,12 @@ impl App {
     pub fn set_default_channel(&self, channel: &str) -> Result<(), AppError> {
         if !CHANNELS.contains(&channel) {
             return Err(AppError::InvalidInput("unknown mixer channel".into()));
+        }
+        if cfg!(not(target_os = "linux")) {
+            return Err(AppError::Unavailable(
+                "a default channel needs the PipeWire mixer; assign apps to channels instead"
+                    .into(),
+            ));
         }
         mixer::set_default_sink(&mixer::sink_name(channel)).map_err(AppError::Unavailable)
     }
@@ -362,7 +357,15 @@ impl App {
         if !CHANNELS.contains(&channel) {
             return Err(AppError::InvalidInput(format!("unknown channel: {channel}")));
         }
-        mixer::move_stream(index, &mixer::sink_name(channel)).map_err(AppError::Unavailable)
+        #[cfg(target_os = "linux")]
+        return crate::native::move_stream(index, &mixer::sink_name(channel))
+            .map_err(AppError::Unavailable);
+        // The saved app route is the whole assignment; the daemon applies it.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = index;
+            Ok(())
+        }
     }
 
     pub fn set_mic_noise_suppression(&self, enabled: bool) -> Result<MixerState, AppError> {

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ use crate::config::{
 use crate::sonar::SonarFx;
 use crate::device::ArctisNovaPro;
 use crate::mixer;
+pub use crate::native::{running_app_names, running_process_names};
 use crate::protocol::NOISE_MODES;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -791,44 +792,22 @@ impl Default for ProfileWatcher {
 /// Foreground watcher: activate the first profile whose `match` pattern matches
 /// a running process; restore the pre-profile mixer snapshot when none match.
 pub fn watch_profiles(state_path: &Path) -> Result<(), String> {
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = state_path;
-        return Err("process matching is only implemented on Linux".into());
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        static STOP: AtomicBool = AtomicBool::new(false);
-        extern "C" fn handle_stop(_sig: libc::c_int) {
-            STOP.store(true, Ordering::Relaxed);
-        }
-
-        println!(
-            "Watching profiles in {} for matching processes (Ctrl+C to stop)",
-            profiles_dir().display()
-        );
-        STOP.store(false, Ordering::Relaxed);
-        let handler = handle_stop as *const () as libc::sighandler_t;
-        let old_term = unsafe { libc::signal(libc::SIGTERM, handler) };
-        let old_int = unsafe { libc::signal(libc::SIGINT, handler) };
-        let mut watcher = ProfileWatcher::new();
-        while !STOP.load(Ordering::Relaxed) {
-            for line in watcher.tick(state_path, None) {
-                eprintln!("coldsteel: {line}");
-            }
-            thread::sleep(WATCH_INTERVAL);
-        }
-        for line in watcher.finish(state_path) {
+    println!(
+        "Watching profiles in {} for matching processes (Ctrl+C to stop)",
+        profiles_dir().display()
+    );
+    let stop = crate::stop::on_terminate();
+    let mut watcher = ProfileWatcher::new();
+    while !stop.load(Ordering::Relaxed) {
+        for line in watcher.tick(state_path, None) {
             eprintln!("coldsteel: {line}");
         }
-        unsafe {
-            libc::signal(libc::SIGTERM, old_term);
-            libc::signal(libc::SIGINT, old_int);
-        }
-        Ok(())
+        thread::sleep(WATCH_INTERVAL);
     }
+    for line in watcher.finish(state_path) {
+        eprintln!("coldsteel: {line}");
+    }
+    Ok(())
 }
 
 // ------------------------------------------------- per-game matching
@@ -859,102 +838,6 @@ pub fn process_pattern_matches(pattern: &str, name: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
-}
-
-/// Lowercase process/exe names for GUI applications currently running
-/// (processes with DISPLAY or WAYLAND_DISPLAY), omitting ColdSteel/shell noise.
-pub fn running_app_names() -> Result<Vec<String>, String> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut names = Vec::new();
-        let entries = fs::read_dir("/proc").map_err(|e| format!("read /proc: {e}"))?;
-        for entry in entries.flatten() {
-            let Some(pid_str) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if !pid_str.chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            let env = fs::read(entry.path().join("environ")).unwrap_or_default();
-            let has_display = env.split(|b| *b == 0).any(|kv| {
-                kv.starts_with(b"WAYLAND_DISPLAY=") || kv.starts_with(b"DISPLAY=")
-            });
-            if !has_display {
-                continue;
-            }
-            let mut found = Vec::new();
-            if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
-                let comm = comm.trim().to_ascii_lowercase();
-                if !comm.is_empty() {
-                    found.push(comm);
-                }
-            }
-            if let Ok(exe) = fs::read_link(entry.path().join("exe")) {
-                if let Some(base) = exe.file_name().and_then(|n| n.to_str()) {
-                    found.push(base.to_ascii_lowercase());
-                }
-            }
-            for name in found {
-                if name.starts_with("coldsteel")
-                    || name.starts_with("parec")
-                    || name.starts_with("pw-")
-                    || name.starts_with("kwin")
-                    || name.starts_with("xdg-desktop")
-                    || name.starts_with("kded")
-                    || name.starts_with("plasmashell")
-                    || name == "pipewire"
-                    || name == "pulseaudio"
-                    || name == "spectacle"
-                {
-                    continue;
-                }
-                names.push(name);
-            }
-        }
-        names.sort();
-        names.dedup();
-        Ok(names)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Err("process matching is only implemented on Linux".into())
-    }
-}
-
-/// Lowercase process names currently visible: `/proc/<pid>/comm` and exe basename.
-pub fn running_process_names() -> Result<Vec<String>, String> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut names = Vec::new();
-        let entries = fs::read_dir("/proc").map_err(|e| format!("read /proc: {e}"))?;
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(pid_str) = file_name.to_str() else {
-                continue;
-            };
-            if !pid_str.chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
-                let comm = comm.trim().to_ascii_lowercase();
-                if !comm.is_empty() {
-                    names.push(comm);
-                }
-            }
-            if let Ok(exe) = fs::read_link(entry.path().join("exe")) {
-                if let Some(base) = exe.file_name().and_then(|n| n.to_str()) {
-                    names.push(base.to_ascii_lowercase());
-                }
-            }
-        }
-        names.sort();
-        names.dedup();
-        Ok(names)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Err("process matching is only implemented on Linux".into())
-    }
 }
 
 /// First profile (sorted by slug) with a match pattern matching any process name.
