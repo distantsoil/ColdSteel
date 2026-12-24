@@ -1,5 +1,5 @@
 ; Per-user installer for ColdSteel (Inno Setup 6.3 or newer). From the repository root:
-;   ISCC.exe /DAppVersion=0.2.0 packaging\windows\coldsteel.iss
+;   ISCC.exe /DAppVersion=0.3.0 packaging\windows\coldsteel.iss
 ; The install folder must match the one src/update.rs uses: the app updates itself there.
 
 #ifndef AppVersion

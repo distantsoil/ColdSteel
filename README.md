@@ -7,6 +7,7 @@
 <p align="center">
   <a href="https://github.com/distantsoil/ColdSteel/releases/latest/download/coldsteel-windows-x86_64-setup.exe"><img src="assets/buttons/download-windows.svg" alt="Download the signed ColdSteel installer for Windows" height="56"></a>
   <a href="#install-on-linux"><img src="assets/buttons/install-linux.svg" alt="Install ColdSteel on CachyOS, Arch and other Linux systems" height="56"></a>
+  <a href="#install-on-macos"><img src="assets/buttons/install-macos.svg" alt="Install ColdSteel on macOS (unsigned)" height="56"></a>
 </p>
 
 <p align="center">
@@ -133,16 +134,11 @@ You need a PipeWire session with `pipewire-pulse` and WirePlumber.
 
 ### CachyOS and Arch Linux
 
-ColdSteel is not in the AUR yet, so CachyOS and Arch users build from a
-checkout. Install the build tools, clone the repository, and run `makepkg`:
+Download the package for x86-64 and install it:
 
 ```bash
-sudo pacman -S --needed base-devel git
-git clone https://github.com/distantsoil/ColdSteel.git
-cd ColdSteel/packaging/arch
-makepkg -si
-sudo udevadm control --reload-rules
-sudo udevadm trigger --subsystem-match=hidraw
+curl -fLO https://github.com/distantsoil/ColdSteel/releases/latest/download/coldsteel-linux-x86_64.pkg.tar.zst
+sudo pacman -U coldsteel-linux-x86_64.pkg.tar.zst
 systemctl --user enable --now coldsteel-mixer.service
 ```
 
@@ -151,8 +147,17 @@ and a systemd user service for the mixer. Install `gpu-screen-recorder` for
 instant replay and `noise-suppression-for-voice` for microphone noise
 suppression.
 
-To upgrade, pull the latest source and run `makepkg -si` again. The in-app
-updater does not replace package-managed binaries.
+To upgrade, run the first two commands again. The in-app updater does not
+replace package-managed binaries. ColdSteel is not in the AUR yet.
+
+To build the package yourself, or on ARM:
+
+```bash
+sudo pacman -S --needed base-devel git
+git clone https://github.com/distantsoil/ColdSteel.git
+cd ColdSteel/packaging/arch
+makepkg -si
+```
 
 ### Build from source
 
@@ -271,7 +276,9 @@ volumes it changed.
 These builds compile and pass their tests on both systems in CI. Per-app volume
 still needs testing on real hardware, so please report what you find.
 
-**Windows:** download and run the installer. It installs for your user only and
+### Install on Windows
+
+Download and run the installer. It installs for your user only and
 needs no administrator rights.
 
 <a href="https://github.com/distantsoil/ColdSteel/releases/latest/download/coldsteel-windows-x86_64-setup.exe"><img src="assets/buttons/download-windows.svg" alt="Download the signed ColdSteel installer for Windows" height="56"></a>
@@ -280,14 +287,25 @@ The app and installer are code signed. SmartScreen may still warn you about a
 new release until enough people have downloaded it; the warning should name a
 verified publisher, not "Unknown publisher".
 
-**macOS:** open the DMG and drag ColdSteel to Applications. The app is not
-notarized, so macOS blocks the first launch: allow it under System Settings >
-Privacy & Security. The first time you turn an app down, macOS asks for
+### Install on macOS
+
+Download the DMG for your Mac, open it and drag ColdSteel to Applications:
+
+- [Apple silicon](https://github.com/distantsoil/ColdSteel/releases/latest/download/coldsteel-macos-aarch64.dmg) (M1 or newer)
+- [Intel](https://github.com/distantsoil/ColdSteel/releases/latest/download/coldsteel-macos-x86_64.dmg)
+
+**The macOS app is unsigned:** it has no Apple developer certificate and is not
+notarized. macOS blocks the first launch, so open it once, then choose **Open
+Anyway** under System Settings > Privacy & Security.
+
+The first time you turn an app down, macOS asks for
 permission to record system audio. ColdSteel needs it to change one app's
 volume, and does not save or send the audio. The change can take up to 40
 seconds to apply after you allow it.
 
-To build from source, install the MSVC Rust toolchain on Windows or the Rust
+### Build on Windows or macOS
+
+Install the MSVC Rust toolchain on Windows or the Rust
 toolchain and Xcode command line tools on macOS:
 
 ```bash

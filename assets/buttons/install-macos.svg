@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="280" height="64" viewBox="0 0 280 64" role="img" aria-label="Install on macOS, unsigned app">
+  <rect width="280" height="64" rx="6" fill="#48484d"/>
+  <rect x=".5" y=".5" width="279" height="63" rx="5.5" fill="none" stroke="#fff" stroke-opacity=".18"/>
+  <path transform="translate(17 15) scale(1.4)" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M18 3a3 3 0 0 0-3 3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0 0-6z"/>
+  <g fill="#fff" font-family="'Segoe UI Variable','Segoe UI',system-ui,-apple-system,Helvetica,Arial,sans-serif">
+    <text x="64" y="30" font-size="18" font-weight="600" textLength="148" lengthAdjust="spacingAndGlyphs">Install on macOS</text>
+    <text x="64" y="48" font-size="12.5" fill-opacity=".92" textLength="196" lengthAdjust="spacingAndGlyphs">Unsigned, Apple silicon and Intel</text>
+  </g>
+</svg>

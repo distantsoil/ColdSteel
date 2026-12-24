@@ -32,6 +32,50 @@ jobs:
       - name: Check all targets
         run: cargo check --locked --all-targets
 
+  # Built and tried on Arch Linux; also the package for CachyOS.
+  arch-package:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install build dependencies
+        run: |
+          source packaging/arch/PKGBUILD
+          pacman -Syu --noconfirm --needed base-devel "${depends[@]}" "${makedepends[@]}"
+        shell: bash
+      - name: Build
+        shell: bash
+        run: |
+          # makepkg refuses to run as root.
+          useradd --create-home builder
+          cp -r . /home/builder/src
+          chown -R builder: /home/builder/src
+          runuser -u builder -- bash -c 'cd ~/src/packaging/arch && makepkg --noconfirm'
+          source packaging/arch/PKGBUILD
+          mkdir -p dist
+          cp "/home/builder/src/packaging/arch/coldsteel-$pkgver-$pkgrel-x86_64.pkg.tar.zst" \
+            dist/coldsteel-linux-x86_64.pkg.tar.zst
+      - name: Install and try the package
+        shell: bash
+        run: |
+          set -x
+          source packaging/arch/PKGBUILD
+          pacman -U --noconfirm dist/coldsteel-linux-x86_64.pkg.tar.zst
+          [[ "$(coldsteel --version)" == *"$pkgver"* ]]
+          ! ldd /usr/bin/coldsteel | grep 'not found'
+          coldsteel devices
+          test -s /usr/lib/udev/rules.d/70-coldsteel.rules
+          test -s /usr/lib/systemd/user/coldsteel-mixer.service
+          test -s /usr/share/applications/coldsteel.desktop
+          pacman -R --noconfirm coldsteel
+          test ! -e /usr/bin/coldsteel
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coldsteel-arch-x86_64
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
   platforms:
     strategy:
       fail-fast: false
