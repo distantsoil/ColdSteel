@@ -9,6 +9,8 @@ on:
 jobs:
   validate:
     runs-on: ubuntu-22.04
+    outputs:
+      sign: ${{ vars.ARTIFACT_SIGNING_PROFILE != '' }}
     steps:
       - uses: actions/checkout@v7
       - name: Tag matches Cargo version
@@ -20,88 +22,36 @@ jobs:
             echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${version}" >&2
             exit 1
           fi
+          source packaging/arch/PKGBUILD
+          if [[ "$pkgver" != "$version" ]]; then
+            echo "packaging/arch/PKGBUILD has version $pkgver, Cargo.toml has $version" >&2
+            exit 1
+          fi
+      - name: Warn about an unsigned Windows release
+        if: vars.ARTIFACT_SIGNING_PROFILE == ''
+        run: echo "::warning::Windows files will not be code signed; see docs/windows-signing.md"
 
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Linux GUI build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            pkg-config \
-            libfontconfig1-dev \
-            libwayland-dev \
-            libxkbcommon-dev \
-            libx11-dev \
-            libxcursor-dev \
-            libxi-dev \
-            libxrandr-dev
-      - name: Test
-        run: cargo test --locked
+  build:
+    needs: validate
+    uses: ./.github/workflows/build.yml
 
-  platforms:
-    needs: [test, validate]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Native builds on matching runners. Artifact names must match
-          # update::asset_name(): coldsteel-<os>-<arch>[.exe].
-          - runner: ubuntu-22.04
-            asset: coldsteel-linux-x86_64
-            binary: coldsteel
-          - runner: ubuntu-24.04-arm
-            asset: coldsteel-linux-aarch64
-            binary: coldsteel
-          - runner: windows-latest
-            asset: coldsteel-windows-x86_64.exe
-            binary: coldsteel.exe
-          - runner: macos-15-intel
-            asset: coldsteel-macos-x86_64
-            binary: coldsteel
-          - runner: macos-15
-            asset: coldsteel-macos-aarch64
-            binary: coldsteel
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Linux GUI build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            pkg-config \
-            libfontconfig1-dev \
-            libwayland-dev \
-            libxkbcommon-dev \
-            libx11-dev \
-            libxcursor-dev \
-            libxi-dev \
-            libxrandr-dev
-      - name: Build
-        run: cargo build --release --locked --bin coldsteel
-      - name: Stage
-        shell: bash
-        run: |
-          mkdir -p dist
-          cp "target/release/${{ matrix.binary }}" "dist/${{ matrix.asset }}"
-          chmod +x "dist/${{ matrix.asset }}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+  sign-windows:
+    needs: [build, validate]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.validate.outputs.sign == 'true'
+    permissions:
+      contents: read
+      id-token: write # Azure login without a stored password
+    uses: ./.github/workflows/sign-windows.yml
+    with:
+      production: true
+    secrets: inherit
 
   publish:
-    needs: [platforms, test, validate]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, validate, sign-windows]
+    # Runs without signing only when signing is not set up, never after it failed.
+    if: >-
+      !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' &&
+      (needs.sign-windows.result == 'success' || needs.validate.outputs.sign == 'false')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -109,16 +59,27 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: coldsteel-*
           merge-multiple: true
+      - name: Replace the Windows files with the signed ones
+        if: needs.validate.outputs.sign == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: signed-windows
+          path: dist
       - name: Checksums
         run: |
           cd dist
           sha256sum \
             coldsteel-linux-x86_64 \
             coldsteel-linux-aarch64 \
+            coldsteel-linux-x86_64.pkg.tar.zst \
             coldsteel-windows-x86_64.exe \
             coldsteel-macos-x86_64 \
-            coldsteel-macos-aarch64 > SHA256SUMS
+            coldsteel-macos-aarch64 \
+            coldsteel-windows-x86_64-setup.exe \
+            coldsteel-macos-x86_64.dmg \
+            coldsteel-macos-aarch64.dmg > SHA256SUMS
       # Requires the repository secret MINISIGN_SECRET_KEY: the unencrypted
       # Ed25519 secret key matching packaging/coldsteel-minisign.pub.
       - name: Install minisign
@@ -139,9 +100,13 @@ jobs:
           for file in \
             coldsteel-linux-x86_64 \
             coldsteel-linux-aarch64 \
+            coldsteel-linux-x86_64.pkg.tar.zst \
             coldsteel-windows-x86_64.exe \
             coldsteel-macos-x86_64 \
             coldsteel-macos-aarch64 \
+            coldsteel-windows-x86_64-setup.exe \
+            coldsteel-macos-x86_64.dmg \
+            coldsteel-macos-aarch64.dmg \
             SHA256SUMS; do
             minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$file" -x "$file.minisig"
           done
@@ -152,12 +117,20 @@ jobs:
             dist/coldsteel-linux-x86_64.minisig
             dist/coldsteel-linux-aarch64
             dist/coldsteel-linux-aarch64.minisig
+            dist/coldsteel-linux-x86_64.pkg.tar.zst
+            dist/coldsteel-linux-x86_64.pkg.tar.zst.minisig
             dist/coldsteel-windows-x86_64.exe
             dist/coldsteel-windows-x86_64.exe.minisig
             dist/coldsteel-macos-x86_64
             dist/coldsteel-macos-x86_64.minisig
             dist/coldsteel-macos-aarch64
             dist/coldsteel-macos-aarch64.minisig
+            dist/coldsteel-windows-x86_64-setup.exe
+            dist/coldsteel-windows-x86_64-setup.exe.minisig
+            dist/coldsteel-macos-x86_64.dmg
+            dist/coldsteel-macos-x86_64.dmg.minisig
+            dist/coldsteel-macos-aarch64.dmg
+            dist/coldsteel-macos-aarch64.dmg.minisig
             dist/SHA256SUMS
             dist/SHA256SUMS.minisig
           generate_release_notes: true

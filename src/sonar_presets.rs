@@ -227,44 +227,6 @@ const CHAT_LESS_NASAL: StaticFx = StaticFx {
     ],
 };
 
-const MIC_LESS_NASAL: StaticFx = StaticFx {
-    preset: "Less Nasal",
-    bass: 0.0,
-    voice: 0.0,
-    treble: 0.0,
-    filters: [
-        EqFilter { enabled: true, kind: FilterType::LowShelf, freq: 31.0, q: 0.7071, gain: -12.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 62.0, q: 0.7071, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 125.0, q: 0.7071, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 250.0, q: 0.7071, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 500.0, q: 0.7071, gain: -2.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 1000.0, q: 0.7071, gain: -4.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 2000.0, q: 0.7071, gain: -2.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 4000.0, q: 0.7071, gain: 2.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 8000.0, q: 0.7071, gain: 4.0 },
-        EqFilter { enabled: true, kind: FilterType::HighShelf, freq: 16000.0, q: 0.7071, gain: 0.0 },
-    ],
-};
-
-const MIC_BALANCED: StaticFx = StaticFx {
-    preset: "Balanced",
-    bass: 0.0,
-    voice: 0.0,
-    treble: 0.0,
-    filters: [
-        EqFilter { enabled: true, kind: FilterType::LowShelf, freq: 31.0, q: 0.7071, gain: -12.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 62.0, q: 0.7071, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 125.0, q: 0.7071, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 250.0, q: 0.7071, gain: -3.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 500.0, q: 0.7071, gain: -2.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 1000.0, q: 0.7071, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 2000.0, q: 0.7071, gain: 2.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 4000.0, q: 0.7071, gain: 3.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 8000.0, q: 0.7071, gain: 1.0 },
-        EqFilter { enabled: true, kind: FilterType::HighShelf, freq: 16000.0, q: 0.7071, gain: 0.0 },
-    ],
-};
-
 const MIC_CLARITY_LOW_PITCH: StaticFx = StaticFx {
     preset: "Clarity Low Pitch",
     bass: 0.0,
@@ -319,25 +281,6 @@ const MIC_DEEP_VOICE: StaticFx = StaticFx {
         EqFilter { enabled: true, kind: FilterType::Peaking, freq: 4000.0, q: 0.7071, gain: 0.0 },
         EqFilter { enabled: true, kind: FilterType::Peaking, freq: 8000.0, q: 0.7071, gain: 0.0 },
         EqFilter { enabled: true, kind: FilterType::HighShelf, freq: 16000.0, q: 0.7071, gain: 0.0 },
-    ],
-};
-
-const MIC_WALKIE_TALKIE: StaticFx = StaticFx {
-    preset: "Walkie Talkie",
-    bass: 0.0,
-    voice: 0.0,
-    treble: 0.0,
-    filters: [
-        EqFilter { enabled: true, kind: FilterType::LowShelf, freq: 31.0, q: 0.7071, gain: -12.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 62.0, q: 0.7071, gain: -12.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 125.0, q: 0.7071, gain: -12.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 250.0, q: 0.7071, gain: -12.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 500.0, q: 0.7071, gain: 5.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 1000.0, q: 0.7071, gain: 6.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 2000.0, q: 0.7071, gain: 6.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 4000.0, q: 0.7071, gain: 5.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 8000.0, q: 0.7071, gain: -12.0 },
-        EqFilter { enabled: true, kind: FilterType::HighShelf, freq: 16000.0, q: 0.7071, gain: -12.0 },
     ],
 };
 
@@ -417,25 +360,6 @@ const GAME_VALORANT_PRO_PRESET: StaticFx = StaticFx {
     ],
 };
 
-const GAME_MUSIC_PUNCHY: StaticFx = StaticFx {
-    preset: "Music: Punchy",
-    bass: 0.0,
-    voice: 0.0,
-    treble: 0.0,
-    filters: [
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 31.25, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 60.0, q: 0.707, gain: 5.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 125.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 350.0, q: 0.707, gain: -2.5 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 500.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 1000.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 2000.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 4000.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 11000.0, q: 0.707, gain: 5.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 16000.0, q: 0.707, gain: 0.0 },
-    ],
-};
-
 const GAME_MOVIE_IMMERSION: StaticFx = StaticFx {
     preset: "Movie: Immersion",
     bass: 0.0,
@@ -447,82 +371,6 @@ const GAME_MOVIE_IMMERSION: StaticFx = StaticFx {
         EqFilter { enabled: true, kind: FilterType::Peaking, freq: 500.0, q: 0.707, gain: -2.5 },
         EqFilter { enabled: true, kind: FilterType::Peaking, freq: 6000.0, q: 0.707, gain: 3.0 },
         EqFilter { enabled: true, kind: FilterType::Peaking, freq: 12000.0, q: 0.707, gain: 4.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 1000.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 2000.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 4000.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 8000.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 16000.0, q: 0.707, gain: 0.0 },
-    ],
-};
-
-const AUX_MUSIC_PUNCHY: StaticFx = StaticFx {
-    preset: "Music: Punchy",
-    bass: 0.0,
-    voice: 0.0,
-    treble: 0.0,
-    filters: [
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 31.25, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 60.0, q: 0.707, gain: 5.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 125.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 350.0, q: 0.707, gain: -2.5 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 500.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 1000.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 2000.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 4000.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 11000.0, q: 0.707, gain: 5.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 16000.0, q: 0.707, gain: 0.0 },
-    ],
-};
-
-const AUX_MUSIC_DEEP_BASS: StaticFx = StaticFx {
-    preset: "Music: Deep Bass",
-    bass: 0.0,
-    voice: 0.0,
-    treble: 0.0,
-    filters: [
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 31.25, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 60.0, q: 0.707, gain: 6.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 150.0, q: 0.707, gain: 3.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 350.0, q: 0.707, gain: -2.5 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 500.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 1000.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 2000.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 4000.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 11000.0, q: 0.707, gain: 3.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 16000.0, q: 0.707, gain: 0.0 },
-    ],
-};
-
-const AUX_MOVIE_IMMERSION: StaticFx = StaticFx {
-    preset: "Movie: Immersion",
-    bass: 0.0,
-    voice: 0.0,
-    treble: 0.0,
-    filters: [
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 80.0, q: 0.707, gain: 4.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 150.0, q: 0.707, gain: 2.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 500.0, q: 0.707, gain: -2.5 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 6000.0, q: 0.707, gain: 3.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 12000.0, q: 0.707, gain: 4.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 1000.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 2000.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 4000.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 8000.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 16000.0, q: 0.707, gain: 0.0 },
-    ],
-};
-
-const AUX_PODCAST: StaticFx = StaticFx {
-    preset: "Podcast",
-    bass: 0.0,
-    voice: 0.0,
-    treble: 0.0,
-    filters: [
-        EqFilter { enabled: true, kind: FilterType::HighPass, freq: 70.0, q: 0.707, gain: 0.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 120.0, q: 0.707, gain: 4.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 700.0, q: 0.707, gain: -3.0 },
-        EqFilter { enabled: true, kind: FilterType::Peaking, freq: 1800.0, q: 0.707, gain: 2.0 },
-        EqFilter { enabled: true, kind: FilterType::HighShelf, freq: 6000.0, q: 0.707, gain: 6.0 },
         EqFilter { enabled: true, kind: FilterType::Peaking, freq: 1000.0, q: 0.707, gain: 0.0 },
         EqFilter { enabled: true, kind: FilterType::Peaking, freq: 2000.0, q: 0.707, gain: 0.0 },
         EqFilter { enabled: true, kind: FilterType::Peaking, freq: 4000.0, q: 0.707, gain: 0.0 },
@@ -545,21 +393,21 @@ fn catalog() -> &'static [(&'static str, &'static StaticFx)] {
         ("chat", &CHAT_BROADCAST),
         ("chat", &CHAT_WALKIE_TALKIE),
         ("chat", &CHAT_LESS_NASAL),
-        ("mic", &MIC_LESS_NASAL),
-        ("mic", &MIC_BALANCED),
+        ("mic", &CHAT_LESS_NASAL),
+        ("mic", &CHAT_BALANCED),
         ("mic", &MIC_CLARITY_LOW_PITCH),
         ("mic", &MIC_BROADCAST_LOW_PITCH),
         ("mic", &MIC_DEEP_VOICE),
-        ("mic", &MIC_WALKIE_TALKIE),
+        ("mic", &CHAT_WALKIE_TALKIE),
         ("game", &GAME_CYBERPUNK_2077),
         ("game", &GAME_FPS_FOOTSTEPS),
         ("game", &GAME_COD_WARZONE),
         ("game", &GAME_VALORANT_PRO_PRESET),
-        ("game", &GAME_MUSIC_PUNCHY),
+        ("game", &MEDIA_MUSIC_PUNCHY),
         ("game", &GAME_MOVIE_IMMERSION),
-        ("aux", &AUX_MUSIC_PUNCHY),
-        ("aux", &AUX_MUSIC_DEEP_BASS),
-        ("aux", &AUX_MOVIE_IMMERSION),
-        ("aux", &AUX_PODCAST),
+        ("aux", &MEDIA_MUSIC_PUNCHY),
+        ("aux", &MEDIA_MUSIC_DEEP_BASS),
+        ("aux", &GAME_MOVIE_IMMERSION),
+        ("aux", &MEDIA_PODCAST),
     ]
 }

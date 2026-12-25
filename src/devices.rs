@@ -140,7 +140,7 @@ fn detect_linux() -> Vec<SteelSeriesDevice> {
             found.push((format!("/dev/{name}"), pid));
         }
     }
-    let mut sinks = pactl_sinks();
+    let mut sinks = crate::native::list_sinks().unwrap_or_default();
     sinks.sort();
     let arctis_sinks: Vec<String> = sinks
         .into_iter()
@@ -217,26 +217,6 @@ fn match_sink(model: &str, sinks: &[String]) -> Option<String> {
     }
     best.map(|(sink, _)| sink.clone())
         .or_else(|| sinks.first().cloned())
-}
-
-#[cfg(target_os = "linux")]
-fn pactl_sinks() -> Vec<String> {
-    let output = match std::process::Command::new("pactl")
-        .args(["list", "short", "sinks"])
-        .output()
-    {
-        Ok(output) => output,
-        Err(_) => return Vec::new(),
-    };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut cols = line.split('\t');
-            cols.nth(1)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-        })
-        .collect()
 }
 
 #[cfg(test)]

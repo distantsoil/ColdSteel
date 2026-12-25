@@ -21,7 +21,7 @@
     --radius: 14px;
   }
   * { box-sizing: border-box; }
-  html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif; }
   body { min-height: 100vh; background: radial-gradient(1200px 600px at 80% -10%, #162233 0%, var(--bg) 55%); }
   header { display: flex; justify-content: space-between; align-items: center; gap: 16px; max-width: 1240px; margin: 0 auto; padding: 22px 20px 6px; }
   .brand { display: flex; align-items: center; gap: 12px; }
@@ -52,37 +52,61 @@
   .bar.spare > span { background: linear-gradient(90deg, var(--accent-2), #a6efff); }
 
   .segmented { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-  button { font: inherit; color: var(--text); background: #1a2433; border: 1px solid #2b3a4d; border-radius: 9px; padding: 9px 12px; cursor: pointer; transition: background .15s ease, border-color .15s ease; }
-  button:hover:not(:disabled) { background: #233148; border-color: #3f5673; }
-  button:disabled { opacity: .45; cursor: not-allowed; }
+  /* Controls are at least 44px tall so they can be hit with a finger. */
+  button { font: inherit; min-height: 46px; color: var(--text); background: #1a2433; border: 1px solid #2b3a4d; border-radius: 10px; padding: 10px 16px; cursor: pointer; touch-action: manipulation; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; transition: background .15s ease, border-color .15s ease; }
+  @media (hover: hover) { button:hover:not(:disabled) { background: #233148; border-color: #3f5673; } }
+  button:active:not(:disabled) { background: #2c3e59; border-color: var(--accent); }
+  :focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+  button:disabled, input:disabled, select:disabled { opacity: .45; cursor: not-allowed; }
   button.active { background: #3a2e14; border-color: var(--accent); color: #ffdb96; }
   button.primary { background: #35280f; border-color: var(--accent); color: #ffdb96; }
   button.ghost { background: transparent; }
 
-  .form-row { display: grid; grid-template-columns: 155px 1fr 42px; gap: 12px; align-items: center; padding: 8px 0; border-bottom: 1px solid #1a2331; }
+  .form-row { display: grid; grid-template-columns: 130px 1fr 44px; gap: 12px; align-items: center; padding: 8px 0; border-bottom: 1px solid #1a2331; }
   .form-row:last-child { border-bottom: 0; }
   .form-row label { color: #c8d3e0; }
   .val { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
-  input[type=range] { width: 100%; accent-color: var(--accent); }
-  select, input[type=text] { width: 100%; font: inherit; color: var(--text); background: #0d1420; border: 1px solid #2b3a4d; border-radius: 8px; padding: 8px 10px; }
-  select:focus, input[type=text]:focus { outline: 2px solid #4b6b8f; outline-offset: 1px; }
-  input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; }
 
-  .inline-checks { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 12px; color: #c8d3e0; }
-  .inline-checks label { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
+  .stepper { display: grid; grid-template-columns: 46px minmax(0, 1fr) 46px; gap: 10px; align-items: center; }
+  .stepper button { padding: 0; font-size: 22px; line-height: 1; }
+
+  /* pan-y keeps the page scrolling when a swipe starts on a slider. */
+  input[type=range] { --p: 0%; -webkit-appearance: none; appearance: none; width: 100%; height: 46px; margin: 0; background: transparent; cursor: pointer; touch-action: pan-y; }
+  input[type=range]::-webkit-slider-runnable-track { height: 10px; border-radius: 999px; background: linear-gradient(90deg, var(--accent) var(--p), #263449 var(--p)); }
+  input[type=range]::-moz-range-track { height: 10px; border-radius: 999px; background: linear-gradient(90deg, var(--accent) var(--p), #263449 var(--p)); }
+  input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 30px; height: 30px; margin-top: -10px; border-radius: 50%; border: 3px solid var(--panel); background: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  input[type=range]::-moz-range-thumb { width: 26px; height: 26px; border-radius: 50%; border: 3px solid var(--panel); background: var(--accent); }
+
+  /* 16px text stops iOS from zooming in when a field gets focus. */
+  select, input[type=text] { width: 100%; min-height: 46px; font: inherit; font-size: 16px; color: var(--text); background: #0d1420; border: 1px solid #2b3a4d; border-radius: 10px; padding: 9px 12px; touch-action: manipulation; }
+  input[type=checkbox] { -webkit-appearance: none; appearance: none; flex: none; position: relative; width: 52px; height: 30px; margin: 0; border-radius: 999px; background: #263449; cursor: pointer; transition: background .15s ease; }
+  input[type=checkbox]::after { content: ""; position: absolute; top: 3px; left: 3px; width: 24px; height: 24px; border-radius: 50%; background: var(--text); transition: transform .15s ease; }
+  input[type=checkbox]:checked { background: var(--accent); }
+  input[type=checkbox]:checked::after { transform: translateX(22px); }
+
+  .inline-checks { display: flex; flex-wrap: wrap; gap: 4px 22px; margin-top: 10px; color: #c8d3e0; }
+  .inline-checks label { display: inline-flex; align-items: center; gap: 10px; min-height: 46px; cursor: pointer; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
 
   .eq-bands { display: grid; grid-template-columns: repeat(10, 1fr); gap: 8px; margin-top: 8px; }
   .band { display: flex; flex-direction: column; align-items: center; gap: 6px; background: #0d1420; border: 1px solid #1d2938; border-radius: 10px; padding: 8px 2px; }
-  .band input[type=range] { writing-mode: vertical-lr; direction: rtl; width: 22px; height: 130px; accent-color: var(--accent-2); }
-  .band .db { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-  .band .name { font-size: 10px; letter-spacing: 1px; color: #74859b; }
+  .band input[type=range] { writing-mode: vertical-lr; direction: rtl; width: 46px; height: 200px; touch-action: pan-x; }
+  .band input[type=range]::-webkit-slider-runnable-track { width: 10px; height: 100%; background: #263449; }
+  .band input[type=range]::-moz-range-track { width: 10px; height: 100%; background: #263449; }
+  .band input[type=range]::-webkit-slider-thumb { margin: 0 0 0 -10px; background: var(--accent-2); box-shadow: 0 0 0 1px var(--accent-2); }
+  .band input[type=range]::-moz-range-thumb { background: var(--accent-2); }
+  .band .db { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .band .name { font-size: 12px; letter-spacing: 1px; color: #74859b; }
   .eq-toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   .eq-toolbar select { width: auto; min-width: 210px; }
 
   .mixer-layout { display: grid; grid-template-columns: 1.25fr .75fr; gap: 22px; }
-  .channel { display: grid; grid-template-columns: 66px 1fr 44px 12px; align-items: center; gap: 10px; padding: 7px 0; }
+  .channel { display: grid; grid-template-columns: 58px 1fr 48px 84px 12px; align-items: center; gap: 10px; padding: 7px 0; }
   .channel label { text-transform: capitalize; color: #c8d3e0; }
   .channel .pct { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .mute { padding: 0; }
+  .mute.on { background: #4a1717; border-color: var(--bad); color: #ffd5d5; }
+  .low { color: var(--bad); }
+  .tabs, .tabs-only { display: none; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: #334255; }
   .dot.on { background: var(--good); box-shadow: 0 0 8px rgba(71,209,138,.6); }
   .balance { padding-top: 8px; border-top: 1px solid #1a2331; margin-top: 8px; }
@@ -92,19 +116,21 @@
   .target-box .row { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
   .target-box .row select { flex: 1 1 180px; min-width: 0; }
   .defaults { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 10px; }
-  .defaults button { padding: 7px 4px; font-size: 12px; }
-  .profile-list { display: flex; flex-direction: column; gap: 8px; max-height: 300px; overflow: auto; }
+  .defaults button { padding: 8px 4px; }
+  .profile-list { display: flex; flex-direction: column; gap: 8px; }
   .profile-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; background: #0d1420; border: 1px solid #1d2938; border-radius: 10px; padding: 10px 12px; }
   .profile-row .name { font-weight: 600; }
   .profile-row .meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
   .profile-actions { display: flex; gap: 6px; flex-shrink: 0; }
-  .profile-actions button { padding: 5px 8px; font-size: 12px; }
+  .profile-actions button { padding: 8px 14px; }
   .profile-form input[type=text] { margin-top: 8px; }
-  .profile-form input[type=file] { margin-top: 8px; width: 100%; color: var(--muted); }
+  .profile-form input[type=file] { margin-top: 8px; width: 100%; min-height: 46px; color: var(--muted); }
+  .profile-form input[type=file]::file-selector-button { font: inherit; min-height: 44px; margin-right: 12px; padding: 8px 14px; color: var(--text); background: #1a2433; border: 1px solid #2b3a4d; border-radius: 10px; }
   .tiny { font-size: 12px; color: var(--muted); line-height: 1.5; }
-  .notice { color: var(--warn); font-size: 12px; min-height: 18px; margin-top: 6px; }
+  .notice { color: var(--warn); font-size: 12px; margin-top: 6px; }
+  .notice:empty, #micNote:empty { display: none; }
 
-  .oled-controls { display: grid; grid-template-columns: 1fr 110px; gap: 10px; }
+  .oled-controls { display: grid; grid-template-columns: 1fr 130px; gap: 10px; }
   .oled-actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
   .oled-hint { margin-top: 10px; }
 
@@ -116,11 +142,58 @@
     main { grid-template-columns: 1fr; }
     .span-2 { grid-column: auto; }
     .mixer-layout { grid-template-columns: 1fr; }
-    .form-row { grid-template-columns: 130px 1fr 38px; }
+  }
+  /* Phones and tablets show one tab at a time; data-in lists the tabs a part belongs to. */
+  @media (max-width: 900px), (pointer: coarse) {
+    body[data-tab=live] [data-in]:not([data-in~=live]),
+    body[data-tab=headset] [data-in]:not([data-in~=headset]),
+    body[data-tab=eq] [data-in]:not([data-in~=eq]),
+    body[data-tab=setup] [data-in]:not([data-in~=setup]) { display: none !important; }
+    .tabs-only { display: inline; }
+    .mixer-layout.split { grid-template-columns: 1fr; }
+    main { padding-bottom: 88px; }
+    .about { padding-bottom: 88px; margin-top: -60px; }
+    .tabs { position: fixed; inset: auto 0 0; z-index: 1; display: flex; justify-content: center; gap: 6px; padding: 6px 8px; background: #0d131d; border-top: 1px solid var(--line); }
+    .tabs button { flex: 1; max-width: 200px; min-height: 50px; padding: 0; background: transparent; border-color: transparent; color: var(--muted); }
+    .tabs button[aria-current=page] { background: #3a2e14; border-color: var(--accent); color: #ffdb96; }
+    .toast { bottom: 76px; }
+  }
+  @media (max-width: 600px) {
+    header { flex-wrap: wrap; padding: 16px 12px 4px; }
+    main { padding: 12px 12px 32px; gap: 12px; }
+    .card { padding: 16px 14px; }
+    .card-head { flex-wrap: wrap; }
+    .segmented button { padding: 10px 4px; }
+    /* Name and value share a line; the slider gets the full width below. */
+    .form-row { grid-template-columns: 1fr auto auto; gap: 2px 10px; }
+    .form-row .stepper, .form-row select { grid-column: 1 / -1; grid-row: 2; }
+    .channel { grid-template-columns: 62px 1fr auto 8px; gap: 0 8px; padding: 3px 0; }
+    .channel label { grid-column: 1 / 3; }
+    .channel .mute { grid-column: 1; grid-row: 2; }
+    .channel .stepper { grid-column: 2 / -1; grid-row: 2; grid-template-columns: 44px minmax(0, 1fr) 44px; gap: 6px; }
+    /* Live fits one screen, so its header is only the connection and batteries. */
+    body[data-tab=live] :is(.brand, #version) { display: none; }
+    body[data-tab=live] .top-status { flex: 1; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; }
+    body[data-tab=live] header { padding-top: 10px; }
+    body[data-tab=live] .card { padding-top: 12px; }
+    body[data-tab=live] .card-head { margin-bottom: 4px; }
+    main { padding-bottom: 76px; }
+    .eq-toolbar, .eq-toolbar select, .eq-toolbar button { width: 100%; }
+    .eq-bands { grid-template-columns: 1fr; }
+    .band { display: grid; grid-template-columns: 34px 1fr 44px; padding: 2px 12px; }
+    .band .db { text-align: right; }
+    .band input[type=range] { writing-mode: horizontal-tb; direction: ltr; width: 100%; height: 46px; touch-action: pan-y; }
+    .band input[type=range]::-webkit-slider-runnable-track { width: auto; height: 10px; }
+    .band input[type=range]::-moz-range-track { width: 100%; height: 10px; }
+    .band input[type=range]::-webkit-slider-thumb { margin: -10px 0 0; }
+    .oled-actions button, .target-box .row button { flex: 1 1 auto; }
+    .profile-row { flex-direction: column; align-items: stretch; }
+    .profile-actions button { flex: 1; }
+    .toast { left: 12px; right: 12px; bottom: 72px; max-width: none; }
   }
 </style>
 </head>
-<body>
+<body data-tab="live">
 <header>
   <div class="brand">
     <img class="logo" src="/icon.png" width="42" height="42" alt="ColdSteel">
@@ -131,12 +204,13 @@
   </div>
   <div class="top-status">
     <span id="connPill" class="pill">Checking base station</span>
+    <span class="tabs-only" data-in="live">Headset <b id="liveHeadset">--</b> &nbsp; Spare <b id="liveSpare">--</b></span>
     <span id="version" class="muted"></span>
   </div>
 </header>
 
 <main>
-  <section class="card">
+  <section class="card" data-in="headset">
     <div class="card-head"><h2>Batteries</h2><span class="tiny" id="deviceName">Arctis Nova Pro Wireless</span></div>
     <div class="battery-row"><span class="battery-state">Headset battery</span><span class="battery-value" id="headsetPct">--</span></div>
     <div class="battery-row"><span class="battery-state">Headset state</span><span class="battery-state" id="headsetState">--</span></div>
@@ -146,7 +220,7 @@
     <div class="bar spare"><span id="spareBar"></span></div>
   </section>
 
-  <section class="card">
+  <section class="card" data-in="headset">
     <div class="card-head"><h2>Noise control</h2></div>
     <div class="segmented">
       <button data-anc="off" data-device-control>Off</button>
@@ -156,7 +230,7 @@
     <p class="sub">Changes apply to the headset immediately. The headset button and base station stay in sync.</p>
   </section>
 
-  <section class="card">
+  <section class="card" data-in="headset">
     <div class="card-head"><h2>Headset &amp; base station</h2></div>
     <div class="form-row">
       <label for="brightness">LED brightness</label>
@@ -185,7 +259,7 @@
     <p class="sub" id="dialToggleNote">Sidetone and mic gain are read back from the headset; brightness and auto-off from the base station. ChatMix dial reporting and base-station icon state are write-only and not read back.</p>
   </section>
 
-  <section class="card">
+  <section class="card" data-in="headset">
     <div class="card-head"><h2>Base-station OLED</h2></div>
     <div class="oled-controls">
       <input id="oledText" type="text" maxlength="120" value="COLDSTEEL" placeholder="Text for the 128x64 screen" data-device-control>
@@ -206,7 +280,7 @@
     <p class="sub oled-hint">Uppercase 5x7 font, auto-wrapped at 128 px. Text, scale and invert are write-only and not read back. CLI equivalent: <code>coldsteel display text "COLDSTEEL" --scale 2</code>.</p>
   </section>
 
-  <section class="card span-2">
+  <section class="card span-2" data-in="eq">
     <div class="card-head">
       <h2>Equalizer</h2>
       <div class="eq-toolbar">
@@ -218,35 +292,37 @@
     <p class="sub">Custom bands are -10..+10 dB in 0.5 dB steps. Applying custom bands writes them to the headset and selects custom preset 4; the preset dropdown sets only the preset. Presets and bands are read back from the headset.</p>
   </section>
 
-  <section class="card span-2">
+  <section class="card span-2" data-in="live setup">
     <div class="card-head">
-      <h2>PipeWire mixer</h2>
+      <h2>Mixer</h2>
       <span id="mixPill" class="pill">Checking mixer</span>
     </div>
-    <div class="mixer-layout">
+    <div class="mixer-layout split">
       <div>
-        <div id="channels"></div>
-        <div id="spatialToggles"></div>
-        <div class="balance">
-          <div class="form-row" style="border-bottom:0; padding-bottom:0; grid-template-columns:70px 1fr 48px">
+        <div id="channels" data-in="live"></div>
+        <div class="inline-checks" id="spatialToggles" data-pipewire data-in="setup"></div>
+        <div class="balance" data-in="setup">
+          <div class="form-row" style="border-bottom:0; padding-bottom:0">
             <label for="balance">Balance</label>
             <input id="balance" type="range" min="-100" max="100" step="1" value="0">
             <span class="val" id="balanceVal">0</span>
           </div>
           <div class="balance-labels"><span>Game</span><span>Chat</span></div>
         </div>
+        <p class="tiny" id="micNote" data-in="live"></p>
         <div class="notice" id="mixNote"></div>
       </div>
-      <div class="target-box">
+      <div class="target-box" data-in="setup">
         <h3>Dial</h3>
         <select id="dialMode">
-          <option value="chatmix">ChatMix + volume (dial button toggles)</option>
+          <option value="chatmix">ChatMix and volume</option>
           <option value="volume">Output volume only</option>
         </select>
         <p class="tiny" style="margin-top:8px">ChatMix mode enables base-station ChatMix/base-station icon reporting: the dial button toggles the display between ChatMix and volume. Both are handled live — ChatMix adjusts Game/Chat levels, volume sets the selected output sink. Volume-only disables ChatMix and maps the dial only to the sink. Useful when a 3.5 mm line-out feeds monitors.</p>
         <h3 style="margin-top:16px">Output target</h3>
         <select id="targetSelect"></select>
         <div class="tiny" id="targetInfo" style="margin-top:8px"></div>
+        <div data-pipewire>
         <h3 style="margin-top:16px">Default sink</h3>
         <div class="defaults">
           <button data-default="game">Game</button>
@@ -255,11 +331,12 @@
           <button data-default="aux">Aux</button>
         </div>
         <p class="tiny" style="margin-top:10px">Apps routed to a ColdSteel channel play into the selected target. For an analog Nova 1, pick the motherboard or USB-DAC output as target.</p>
+        </div>
       </div>
     </div>
   </section>
 
-  <section class="card span-2">
+  <section class="card span-2" data-in="setup">
     <div class="card-head">
       <h2>Profiles</h2>
       <span class="tiny" id="profileCount"></span>
@@ -282,23 +359,35 @@
     </div>
   </section>
 </main>
-<p class="about">
+<p class="about" data-in="setup">
   ColdSteel is MIT licensed and free to use. Support is optional.
   <a href="https://github.com/distantsoil/ColdSteel">GitHub</a>
   · <a href="https://ko-fi.com/distantsoil">Ko-fi</a>
   · <a href="https://donate.stripe.com/00wfZg3Hhgk3bV5eFw3Je00">Stripe</a>
 </p>
 
+<nav class="tabs" aria-label="Sections">
+  <button data-go="live">Live</button>
+  <button data-go="headset">Headset</button>
+  <button data-go="eq">EQ</button>
+  <button data-go="setup">Setup</button>
+</nav>
+
 <div id="toast" class="toast"></div>
 
 <script>
 const $ = (sel) => document.querySelector(sel);
 const channelNames = ["game", "chat", "media", "aux"];
+const faders = { master: "Master", game: "Game", chat: "Chat", media: "Media", aux: "Aux", mic: "Mic" };
 let toastTimer = null;
 let lastConnected = null;
 let lastMixAvailable = null;
 let lastProfilesKey = "";
 let eqDirty = false;
+let held = null; // slider being dragged or stepped; refreshes must not move it
+let heldTimer = null;
+let dragging = null; // value and EQ state from before the current touch
+let scrolled = false;
 
 function toast(message, bad) {
   const el = $("#toast");
@@ -315,6 +404,7 @@ async function api(path, body) {
     body: JSON.stringify(body),
   };
   const res = await fetch(path, options);
+  if (res.status === 401) location.reload(); // this device was removed; show the pairing page
   let data = {};
   try { data = await res.json(); } catch (e) {}
   if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
@@ -341,6 +431,65 @@ function balanceFromLevels(game, chat) {
   return Math.max(0, Math.min(100, 100 - game));
 }
 
+// Touch browsers may not focus a slider, so the focus check alone is not enough.
+function busy(el, sync) { return el === held || (!sync && document.activeElement === el); }
+function hold(el) { clearTimeout(heldTimer); held = el; }
+function release() { clearTimeout(heldTimer); heldTimer = setTimeout(() => { held = null; }, 500); }
+function paint(el) { el.style.setProperty("--p", 100 * (el.value - el.min) / (el.max - el.min) + "%"); }
+
+// Large - and + buttons around a slider, for exact changes without dragging.
+function addStepper(input, step, name) {
+  const wrap = document.createElement("div"); wrap.className = "stepper";
+  input.replaceWith(wrap);
+  let timer = null;
+  const button = (sign, text, verb) => {
+    const b = document.createElement("button"); b.type = "button"; b.textContent = text;
+    b.setAttribute("aria-label", verb + " " + name);
+    if ("deviceControl" in input.dataset) b.dataset.deviceControl = "";
+    b.addEventListener("click", () => {
+      const at = input.value / step;
+      hold(input);
+      input.value = String(step * (sign > 0 ? Math.floor(at) + 1 : Math.ceil(at) - 1));
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      // Send once after a run of taps.
+      clearTimeout(timer);
+      timer = setTimeout(() => { input.dispatchEvent(new Event("change", { bubbles: true })); release(); }, 300);
+    });
+    return b;
+  };
+  wrap.append(button(-1, "\u2212", "Lower"), input, button(1, "+", "Raise"));
+}
+
+// Follow the finger: one request at a time, always with the newest level.
+function liveFader(input, ch) {
+  let from = null, wanted = null, sending = null, sent = false;
+  const pump = async () => {
+    while (wanted !== null) {
+      const percent = wanted;
+      wanted = null;
+      sent = true;
+      try { await api("/api/mixer", { channel: ch, percent, live: true }); } catch (err) { wanted = null; }
+    }
+    sending = null;
+  };
+  const finish = async () => {
+    const body = { channel: ch, percent: Number(input.value) };
+    if (from !== null) body.from = from;
+    from = wanted = null;
+    sent = false;
+    await sending;
+    send("/api/mixer", body);
+  };
+  input.addEventListener("pointerdown", () => { from = Number(input.value); sent = false; });
+  input.addEventListener("input", () => {
+    if (!dragging || !dragging.moved) return;
+    wanted = Number(input.value);
+    sending = sending || pump();
+  });
+  input.addEventListener("change", finish);
+  input.addEventListener("undo", () => { if (sent) finish(); else from = null; });
+}
+
 function buildStaticControls() {
   // Auto-off options come from the server state; seed with defaults until then.
   const auto = $("#autoOff");
@@ -365,7 +514,7 @@ function buildStaticControls() {
       const name = document.createElement("span"); name.className = "name"; name.textContent = "B" + (i + 1);
       const input = document.createElement("input");
       input.type = "range"; input.min = "-10"; input.max = "10"; input.step = "0.5"; input.value = "0";
-      input.id = "eqBand" + i; input.dataset.deviceControl = "";
+      input.id = "eqBand" + i; input.setAttribute("aria-label", "EQ band " + (i + 1)); input.dataset.deviceControl = "";
       const db = document.createElement("span"); db.className = "db"; db.id = "eqBandVal" + i; db.textContent = "0.0";
       input.addEventListener("input", () => { db.textContent = Number(input.value).toFixed(1); eqDirty = true; });
       wrap.append(name, input, db); eqBands.appendChild(wrap);
@@ -373,17 +522,21 @@ function buildStaticControls() {
   }
   const channels = $("#channels");
   if (channels.children.length === 0) {
-    const labels = { game: "Game", chat: "Chat", media: "Media", aux: "Aux" };
-    channelNames.forEach((ch) => {
+    Object.keys(faders).forEach((ch) => {
       const row = document.createElement("div"); row.className = "channel";
-      const label = document.createElement("label"); label.htmlFor = "ch-" + ch; label.textContent = labels[ch];
+      const label = document.createElement("label"); label.htmlFor = "ch-" + ch; label.textContent = faders[ch];
       const input = document.createElement("input");
       input.type = "range"; input.min = "0"; input.max = "100"; input.step = "1"; input.value = "100"; input.id = "ch-" + ch;
       const pct = document.createElement("span"); pct.className = "pct"; pct.id = "chVal-" + ch; pct.textContent = "100%";
-      const dot = document.createElement("span"); dot.className = "dot"; dot.id = "dot-" + ch; dot.title = "Mixer sink running";
+      const dot = document.createElement("span"); dot.id = "dot-" + ch;
+      if (channelNames.includes(ch)) { dot.className = "dot"; dot.title = "Mixer sink running"; }
+      const mute = document.createElement("button"); mute.className = "mute"; mute.id = "mute-" + ch; mute.textContent = "Mute";
+      mute.setAttribute("aria-label", "Mute " + faders[ch]);
+      mute.addEventListener("click", () => send("/api/mixer", { channel: ch, mute: mute.getAttribute("aria-pressed") !== "true" }));
       input.addEventListener("input", () => { pct.textContent = input.value + "%"; });
-      input.addEventListener("change", () => send("/api/mixer", { channel: ch, percent: Number(input.value) }));
-      row.append(label, input, pct, dot); channels.appendChild(row);
+      liveFader(input, ch);
+      row.append(label, input, pct, mute, dot); channels.appendChild(row);
+      addStepper(input, 5, faders[ch] + " volume");
     });
   }
   const spatialToggles = $("#spatialToggles");
@@ -394,15 +547,51 @@ function buildStaticControls() {
       box.type = "checkbox";
       box.id = "spatial-" + ch;
       box.addEventListener("change", () => send("/api/mixer", { channel: ch, spatial: box.checked }));
-      label.append(box, document.createTextNode(" " + ch + " spatial audio"));
+      label.append(box, document.createTextNode(ch[0].toUpperCase() + ch.slice(1) + " spatial audio"));
       spatialToggles.appendChild(label);
     });
   }
+  addStepper($("#brightness"), 1, "LED brightness");
+  addStepper($("#micGain"), 1, "microphone gain");
+  addStepper($("#sidetone"), 1, "sidetone");
+  addStepper($("#balance"), 10, "balance");
   const target = $("#targetSelect");
   target.addEventListener("change", () => send("/api/mixer", { target: target.value }));
 }
 
+function showTab(name) {
+  if (!document.querySelector('[data-go="' + name + '"]')) name = "live";
+  document.body.dataset.tab = name;
+  document.querySelectorAll("[data-go]").forEach((b) => {
+    if (b.dataset.go === name) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+  });
+  localStorage.setItem("tab", name);
+  window.scrollTo(0, 0);
+}
+
 function wireEvents() {
+  document.querySelectorAll("[data-go]").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.go)));
+  showTab(localStorage.getItem("tab"));
+  document.addEventListener("pointerdown", (e) => { if (e.target.matches("input[type=range]")) { hold(e.target); dragging = { value: e.target.value, eqDirty, x: e.clientX, moved: e.pointerType === "mouse" }; scrolled = false; } });
+  // A touch may turn into a page scroll, so wait for sideways movement.
+  document.addEventListener("pointermove", (e) => { if (dragging && Math.abs(e.clientX - dragging.x) > 8) dragging.moved = true; }, true);
+  document.addEventListener("pointerup", () => { if (dragging) release(); dragging = null; });
+  // The swipe became a page scroll: undo the jump the browser made on touch
+  // and drop the change event that follows.
+  document.addEventListener("pointercancel", () => {
+    if (!dragging) return;
+    const before = dragging;
+    dragging = null;
+    scrolled = true;
+    held.value = before.value;
+    held.dispatchEvent(new Event("input", { bubbles: true }));
+    held.dispatchEvent(new Event("undo"));
+    eqDirty = before.eqDirty;
+    setTimeout(() => { scrolled = false; }, 100);
+    release();
+  });
+  document.addEventListener("change", (e) => { if (scrolled) e.stopImmediatePropagation(); }, true);
+  document.addEventListener("input", (e) => { if (e.target.type === "range") paint(e.target); });
   document.querySelectorAll("[data-anc]").forEach((btn) => {
     btn.addEventListener("click", () => send("/api/device/settings", { anc: btn.dataset.anc }));
   });
@@ -494,30 +683,30 @@ function render(data, forceSync) {
       btn.classList.toggle("active", btn.dataset.anc === s.noise_control);
     });
     const brightness = $("#brightness");
-    if (sync || document.activeElement !== brightness) {
+    if (!busy(brightness, sync)) {
       brightness.value = s.brightness;
       setText("#brightnessVal", s.brightness);
     }
     const auto = $("#autoOff");
-    if (sync || document.activeElement !== auto) auto.value = String(s.auto_off_value);
+    if (!busy(auto, sync)) auto.value = String(s.auto_off_value);
     const audio = dev.audio;
     if (audio) {
       const mic = $("#micGain");
-      if (sync || document.activeElement !== mic) {
+      if (!busy(mic, sync)) {
         mic.value = audio.mic_volume;
         setText("#micGainVal", audio.mic_volume);
       }
       const side = $("#sidetone");
-      if (sync || document.activeElement !== side) {
+      if (!busy(side, sync)) {
         side.value = audio.sidetone;
         setText("#sidetoneVal", audio.sidetone);
       }
       const eqPreset = $("#eqPreset");
-      if (sync || document.activeElement !== eqPreset) eqPreset.value = String(audio.eq_preset);
+      if (!busy(eqPreset, sync)) eqPreset.value = String(audio.eq_preset);
       if (Array.isArray(audio.eq_bands) && !eqDirty) {
         for (let i = 0; i < 10; i++) {
           const band = $("#eqBand" + i);
-          if (!band || (!sync && document.activeElement === band)) continue;
+          if (!band || busy(band, sync)) continue;
           const db = Number(audio.eq_bands[i]);
           if (!Number.isFinite(db)) continue;
           band.value = db;
@@ -532,6 +721,16 @@ function render(data, forceSync) {
     document.querySelectorAll("[data-anc]").forEach((btn) => btn.classList.remove("active"));
     setText("#brightnessVal", "--");
   }
+
+  const live = (sel, battery, on) => {
+    const el = $(sel);
+    el.textContent = on ? battery.percent + "%" + (battery.charging ? " charging" : "") : "--";
+    el.className = on && battery.percent <= 20 && !battery.charging ? "low" : "";
+  };
+  const st = online ? dev.status : null;
+  live("#liveHeadset", st && st.headset, !!st && st.headset.online);
+  live("#liveSpare", st && st.spare, !!st && st.spare.present);
+  setText("#micNote", st && st.mic_muted ? "The headset's own mute button is on, so its microphone is silent." : "");
 
   const mix = data.mixer;
   const mixPill = $("#mixPill");
@@ -548,20 +747,31 @@ function render(data, forceSync) {
     dialNote.textContent = "Sidetone, mic gain, EQ preset and bands, brightness and auto-off are read back. ChatMix dial reporting and base-station icon state are write-only and not read back.";
   }
   let note = "";
-  if (!mix.available) note = "Mixer unavailable: " + (mix.error || "PipeWire tools are not available on this host.");
-  else if (!mix.running) note = "Settings are saved; run `coldsteel mix run` (or start coldsteel-mixer.service) to activate them.";
+  if (!mix.available) note = "Mixer unavailable: " + (mix.error || "no audio output was found.");
+  else if (!mix.running) note = data.pipewire
+    ? "Settings are saved; run `coldsteel mix run` (or start coldsteel-mixer.service) to activate them."
+    : "Settings are saved; open the ColdSteel app to activate them.";
   setText("#mixNote", note);
   const mixSync = !!forceSync || lastMixAvailable !== mix.available;
   lastMixAvailable = mix.available;
 
   const channels = mix.state.channels;
-  channelNames.forEach((ch) => {
+  const levels = { ...channels, master: mix.effective_target ? mix.output_volume : null, mic: mix.mic_volume };
+  Object.keys(faders).forEach((ch) => {
     const input = $("#ch-" + ch);
-    const value = Math.round(channels[ch]);
-    if (mixSync || document.activeElement !== input) {
+    const missing = levels[ch] === null || levels[ch] === undefined;
+    const value = missing ? 0 : Math.round(levels[ch]);
+    input.closest(".channel").querySelectorAll("input, button").forEach((el) => { el.disabled = missing; });
+    const muted = !missing && value === 0;
+    const mute = $("#mute-" + ch);
+    mute.textContent = muted ? "Muted" : "Mute";
+    mute.classList.toggle("on", muted);
+    mute.setAttribute("aria-pressed", String(muted));
+    if (!busy(input, mixSync)) {
       input.value = String(value);
-      setText("#chVal-" + ch, value + "%");
+      setText("#chVal-" + ch, missing ? "--" : value + "%");
     }
+    if (!channelNames.includes(ch)) return;
     const dot = $("#dot-" + ch);
     dot.classList.toggle("on", !!(mix.sinks_running && mix.sinks_running[ch]));
   });
@@ -569,17 +779,17 @@ function render(data, forceSync) {
     const box = $("#spatial-" + ch);
     if (!box) return;
     const on = !!(mix.state.sonar && mix.state.sonar[ch] && mix.state.sonar[ch].spatial);
-    if (mixSync || document.activeElement !== box) box.checked = on;
+    if (!busy(box, mixSync)) box.checked = on;
   });
   const balance = balanceFromLevels(Number(channels.game), Number(channels.chat));
   const balInput = $("#balance");
-  if (mixSync || document.activeElement !== balInput) {
+  if (!busy(balInput, mixSync)) {
     balInput.value = String(balance);
     setText("#balanceVal", balance);
   }
 
   const dialMode = $("#dialMode");
-  if (mixSync || document.activeElement !== dialMode) {
+  if (!busy(dialMode, mixSync)) {
     dialMode.value = mix.state.dial_mode || "chatmix";
   }
 
@@ -595,7 +805,7 @@ function render(data, forceSync) {
     targetSelect.innerHTML = optionsHtml;
     targetSelect.dataset.options = optionsHtml;
   }
-  if (mixSync || document.activeElement !== targetSelect) targetSelect.value = wanted;
+  if (!busy(targetSelect, mixSync)) targetSelect.value = wanted;
   targetSelect.disabled = !mix.available;
   targetSelect.options[0].textContent = "Auto" + (mix.effective_target ? " (" + mix.effective_target + ")" : " (Arctis base station)");
   const info = [];
@@ -606,6 +816,8 @@ function render(data, forceSync) {
   if (mix.default_sink) info.push("Desktop default: " + mix.default_sink);
   setText("#targetInfo", info.join(" · "));
   document.querySelectorAll("[data-default]").forEach((btn) => { btn.disabled = !mix.running; });
+  document.querySelectorAll("[data-pipewire]").forEach((el) => { el.style.display = data.pipewire ? "" : "none"; });
+  document.querySelectorAll("input[type=range]").forEach(paint);
   renderProfiles(data.profiles || []);
 }
 
@@ -644,7 +856,7 @@ function renderProfiles(profiles) {
   if (profiles.length === 0) {
     const empty = document.createElement("div");
     empty.className = "tiny";
-    empty.textContent = "No profiles yet. Configure the mixer, then save the current settings on the right.";
+    empty.textContent = "No profiles yet. Set up the mixer, then use Save current settings.";
     list.appendChild(empty);
     return;
   }
@@ -697,7 +909,7 @@ async function refresh(forceSync) {
 buildStaticControls();
 wireEvents();
 refresh(true);
-setInterval(() => refresh(false), 1500);
+setInterval(() => { if (!dragging) refresh(false); }, 1500);
 </script>
 </body>
 </html>

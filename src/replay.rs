@@ -12,6 +12,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::config::config_dir;
+use crate::fsutil::{find_in_path, home_dir, now_ms, write_atomic};
 
 const DEFAULT_SECONDS: u32 = 30;
 const DEFAULT_POST_SECONDS: u32 = 5;
@@ -91,28 +92,10 @@ pub fn save_config(cfg: &ReplayConfig) -> Result<(), String> {
 }
 
 fn save_config_at(path: &Path, cfg: &ReplayConfig) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
     let mut cfg = cfg.clone();
     cfg.clamp();
     let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if let Err(first) = fs::rename(&tmp, path) {
-        // Windows cannot replace an existing destination with rename; retry.
-        if fs::remove_file(path).is_ok() {
-            fs::rename(&tmp, path).map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                format!("replace {}: {e}", path.display())
-            })
-        } else {
-            let _ = fs::remove_file(&tmp);
-            Err(format!("replace {}: {first}", path.display()))
-        }
-    } else {
-        Ok(())
-    }
+    write_atomic(path, text.as_bytes())
 }
 
 pub fn status() -> ReplayStatus {
@@ -322,16 +305,16 @@ pub fn save() -> Result<String, String> {
     }
     // Cross-process guard: a marker file so concurrent CLI/GUI saves cannot stack.
     let marker = pending_marker_path();
-    let now_ms = now_unix_ms();
+    let now = now_ms();
     let initial = PendingMarker {
         owner_pid: std::process::id(),
         target_pid: pid,
-        created_ms: now_ms,
+        created_ms: now,
         timeout_ms: u64::from(post_seconds) * 1000 + PENDING_MARKER_GRACE_MS,
     };
     let mut created = create_pending_marker(&marker, &initial)?;
     if !created {
-        let _ = cleanup_stale_pending_marker_at(&marker, now_ms);
+        let _ = cleanup_stale_pending_marker_at(&marker, now);
         created = create_pending_marker(&marker, &initial)?;
         if !created {
             return Err("a clip save is already pending".into());
@@ -386,13 +369,6 @@ struct PendingMarker {
     timeout_ms: u64,
 }
 
-fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
 fn marker_owner_alive(owner_pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -442,13 +418,7 @@ fn create_pending_marker(path: &Path, marker: &PendingMarker) -> Result<bool, St
 
 #[cfg(unix)]
 fn update_pending_marker_owner(path: &Path, marker: &PendingMarker) -> Result<(), String> {
-    let body = serde_json::to_vec(marker).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, &body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("replace {}: {e}", path.display())
-    })
+    write_atomic(path, &serde_json::to_vec(marker).map_err(|e| e.to_string())?)
 }
 
 /// Remove a pending-save marker when its timeout elapsed or its owner process is gone.
@@ -480,7 +450,7 @@ fn cleanup_stale_pending_marker_at(path: &Path, now_ms: u64) -> bool {
 }
 
 fn cleanup_stale_pending_marker() {
-    let _ = cleanup_stale_pending_marker_at(&pending_marker_path(), now_unix_ms());
+    let _ = cleanup_stale_pending_marker_at(&pending_marker_path(), now_ms());
 }
 
 #[cfg(unix)]
@@ -619,25 +589,24 @@ fn list_clips_in(dir: &Path) -> Vec<SavedClip> {
 }
 
 pub fn open_path(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        let mut child = Command::new("xdg-open")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("xdg-open {}: {e}", path.display()))?;
-        thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Err("opening files requires Linux".into())
-    }
+    let opener = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut child = Command::new(opener)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{opener} {}: {e}", path.display()))?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 pub fn open_folder() -> Result<(), String> {
@@ -784,17 +753,14 @@ fn command_exists(name: &str) -> bool {
 }
 
 fn find_command(name: &str) -> Option<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(paths) = env::var_os("PATH") {
-        dirs.extend(env::split_paths(&paths));
-    }
-    if let Ok(home) = env::var("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/bin"));
-    }
-    dirs.push(PathBuf::from("/usr/bin"));
-    dirs.into_iter()
-        .map(|dir| dir.join(name))
-        .find(|path| path.is_file())
+    find_in_path(name).or_else(|| {
+        home_dir()
+            .map(|home| home.join(".local/bin"))
+            .into_iter()
+            .chain([PathBuf::from("/usr/bin")])
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+    })
 }
 
 fn portal_token_path() -> PathBuf {
@@ -911,8 +877,7 @@ fn videos_dir() -> PathBuf {
             return PathBuf::from(dir);
         }
     }
-    let home = env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join("Videos")
+    home_dir().unwrap_or_default().join("Videos")
 }
 
 #[cfg(test)]
@@ -1044,7 +1009,7 @@ mod tests {
         std::env::temp_dir().join(format!(
             "coldsteel-replay-{name}-{}-{}.pending",
             std::process::id(),
-            now_unix_ms()
+            now_ms()
         ))
     }
 
@@ -1052,7 +1017,7 @@ mod tests {
     fn active_pending_marker_blocks_double_save() {
         let path = temp_marker("active");
         let _ = fs::remove_file(&path);
-        let now = now_unix_ms();
+        let now = now_ms();
         let marker = PendingMarker {
             owner_pid: std::process::id(),
             target_pid: 1234,
@@ -1086,7 +1051,7 @@ mod tests {
     #[test]
     fn legacy_or_corrupt_pending_marker_is_stale() {
         let path = temp_marker("legacy");
-        let now = now_unix_ms();
+        let now = now_ms();
         fs::write(&path, b"").unwrap();
         assert!(!cleanup_stale_pending_marker_at(&path, now));
         assert!(path.exists());
@@ -1103,7 +1068,7 @@ mod tests {
     fn pending_marker_with_dead_owner_is_stale() {
         let path = temp_marker("dead-owner");
         let _ = fs::remove_file(&path);
-        let now = now_unix_ms();
+        let now = now_ms();
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let dead_pid = child.id();
         let _ = child.wait();

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::fsutil::{back_up_corrupt, home_dir, lock_file, read_for_update, write_atomic};
 use crate::sonar::SonarFx;
 
 pub const CHANNELS: [&str; 4] = ["game", "chat", "media", "aux"];
@@ -202,23 +203,6 @@ impl MixerState {
     }
 }
 
-fn home_dir() -> PathBuf {
-    if let Ok(home) = env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home);
-        }
-    }
-    if let Ok(profile) = env::var("USERPROFILE") {
-        if !profile.is_empty() {
-            return PathBuf::from(profile);
-        }
-    }
-    if let (Ok(drive), Ok(path)) = (env::var("HOMEDRIVE"), env::var("HOMEPATH")) {
-        return PathBuf::from(format!("{drive}{path}"));
-    }
-    PathBuf::from(".")
-}
-
 pub fn config_dir() -> PathBuf {
     if let Ok(override_dir) = env::var("COLDSTEEL_CONFIG_DIR") {
         if !override_dir.is_empty() {
@@ -231,7 +215,7 @@ pub fn config_dir() -> PathBuf {
             .ok()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"));
+            .unwrap_or_else(|| home_dir().unwrap_or_default().join("AppData").join("Roaming"));
         return base.join("coldsteel");
     }
     #[cfg(not(windows))]
@@ -240,7 +224,7 @@ pub fn config_dir() -> PathBuf {
             .ok()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| home_dir().join(".config"));
+            .unwrap_or_else(|| home_dir().unwrap_or_default().join(".config"));
         base.join("coldsteel")
     }
 }
@@ -249,94 +233,9 @@ pub fn mixer_state_path() -> PathBuf {
     config_dir().join("mixer.json")
 }
 
-pub fn pipewire_config_path() -> PathBuf {
-    config_dir().join("pipewire.conf")
-}
-
-struct StateLock {
-    #[cfg(any(unix, windows))]
-    #[cfg_attr(windows, allow(dead_code))]
-    file: fs::File,
-}
-
-#[cfg(unix)]
-impl Drop for StateLock {
-    fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
-fn lock_state(path: &Path) -> Result<StateLock, String> {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "mixer.json".into());
-    let lock_path = path.with_file_name(format!("{name}.lock"));
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-        }
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(format!("lock {}: {}", lock_path.display(), std::io::Error::last_os_error()));
-        }
-        Ok(StateLock { file })
-    }
-    #[cfg(windows)]
-    {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-        }
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
-        file.lock()
-            .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
-        Ok(StateLock { file })
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (&lock_path, path);
-        Ok(StateLock {})
-    }
-}
-
-fn write_atomic(path: &Path, body: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "mixer.json".into());
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if let Err(first) = fs::rename(&tmp, path) {
-        // Windows cannot replace an existing destination with rename; retry.
-        if fs::remove_file(path).is_ok() {
-            fs::rename(&tmp, path).map_err(|e| format!("write {}: {e}", path.display()))?;
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("write {}: {first}", path.display()));
-        }
-    }
-    Ok(())
+fn lock_state(path: &Path) -> Result<fs::File, String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    lock_file(&path.with_file_name(format!("{name}.lock")))
 }
 
 pub fn load_mixer_state(path: &Path) -> MixerState {
@@ -354,12 +253,7 @@ fn parse_state_or_backup(path: &Path, bytes: &[u8]) -> MixerState {
             state
         }
         Err(_) => {
-            // Keep the unreadable file for recovery before a later write
-            // replaces it with defaults.
-            if !bytes.is_empty() {
-                let backup = path.with_extension("json.corrupt.bak");
-                let _ = fs::write(&backup, bytes);
-            }
+            back_up_corrupt(path, bytes);
             MixerState::default()
         }
     }
@@ -377,9 +271,9 @@ pub fn update_mixer_state(
     mutate: impl FnOnce(&mut MixerState),
 ) -> Result<MixerState, String> {
     let _lock = lock_state(path)?;
-    let mut state = match fs::read(path) {
-        Ok(bytes) => parse_state_or_backup(path, &bytes),
-        Err(_) => MixerState::default(),
+    let mut state = match read_for_update(path)? {
+        Some(bytes) => parse_state_or_backup(path, &bytes),
+        None => MixerState::default(),
     };
     state.normalize();
     mutate(&mut state);
@@ -391,37 +285,7 @@ pub fn update_mixer_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = env::temp_dir().join(format!(
-                "coldsteel-config-{}-{}-{}",
-                std::process::id(),
-                name,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl std::ops::Deref for TempDir {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::fsutil::TempDir;
 
     fn temp_dir(name: &str) -> TempDir {
         TempDir::new(name)
@@ -507,6 +371,35 @@ mod tests {
         let state = update_mixer_state(&path, |s| s.target = Some("speakers".into())).unwrap();
         assert_eq!(state.target.as_deref(), Some("speakers"));
         assert_eq!(load_mixer_state(&path).target.as_deref(), Some("speakers"));
+    }
+
+    #[test]
+    fn update_refuses_to_replace_a_file_it_cannot_read() {
+        let dir = temp_dir("unreadable");
+        let path = dir.join("mixer.json");
+        fs::create_dir(&path).unwrap();
+        let err = update_mixer_state(&path, |s| s.channels.game = 5).unwrap_err();
+        assert!(err.starts_with("read "), "{err}");
+    }
+
+    #[test]
+    fn channel_targets_are_trimmed_and_fall_back() {
+        let mut state = MixerState {
+            target: Some("speakers".into()),
+            channel_targets: ChannelTargets {
+                game: Some("   ".into()),
+                chat: Some("  chat-out ".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.normalize();
+        assert_eq!(state.channel_targets.game, None);
+        assert_eq!(state.resolved_channel_target("chat", Some("fallback")), Some("chat-out"));
+        assert_eq!(state.resolved_channel_target("media", Some("fallback")), Some("speakers"));
+        state.target = Some("   ".into());
+        state.normalize();
+        assert_eq!(state.target, None);
     }
 
     #[test]

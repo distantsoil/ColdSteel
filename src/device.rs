@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::fsutil::lock_file;
 use crate::oled;
 use crate::protocol::{
     command_frame, eq_payload, parse_audio_settings, parse_event, parse_status, parse_ux_settings,
@@ -27,66 +28,6 @@ pub struct DeviceReadings {
     pub ux: Option<UxSettings>,
 }
 
-struct HidLock {
-    #[cfg(any(unix, windows))]
-    #[cfg_attr(windows, allow(dead_code))]
-    file: fs::File,
-}
-
-#[cfg(unix)]
-impl Drop for HidLock {
-    fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
-fn acquire_file_lock(path: &Path) -> Result<HidLock, String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| format!("open {}: {e}", path.display()))?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(format!(
-                "lock {}: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(HidLock { file })
-    }
-    #[cfg(windows)]
-    {
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| format!("open {}: {e}", path.display()))?;
-        file.lock()
-            .map_err(|e| format!("lock {}: {e}", path.display()))?;
-        Ok(HidLock { file })
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        Ok(HidLock {})
-    }
-}
-
 impl ArctisNovaPro {
     pub fn open() -> Result<Self, String> {
         Ok(Self {
@@ -104,7 +45,7 @@ impl ArctisNovaPro {
     }
 
     fn transaction<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-        let _lock = acquire_file_lock(&self.lock_path)?;
+        let _lock = lock_file(&self.lock_path)?;
         f()
     }
 
@@ -149,26 +90,6 @@ impl ArctisNovaPro {
         self.transport.read(timeout_ms)
     }
 
-    fn wait_for(
-        &self,
-        accept: impl Fn(&[u8]) -> bool,
-        timeout_ms: u32,
-    ) -> Result<Option<Vec<u8>>, String> {
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(None);
-            }
-            let remaining = (deadline - now).as_millis().min(u32::MAX as u128) as u32;
-            if let Some(frame) = self.transport.read(remaining.max(1))? {
-                if accept(&frame) {
-                    return Ok(Some(frame));
-                }
-            }
-        }
-    }
-
     fn wait_for_collecting(
         &self,
         accept: impl Fn(&[u8]) -> bool,
@@ -205,37 +126,31 @@ impl ArctisNovaPro {
         Ok(frame.and_then(|f| parse(&f)))
     }
 
-    pub fn status(&self, timeout_ms: u32) -> Result<DeviceStatus, String> {
+    /// One request and its reply under the HID lock.
+    fn request<T>(
+        &self,
+        cmd: u8,
+        parse: impl Fn(&[u8]) -> Option<T>,
+        timeout_ms: u32,
+        what: &str,
+    ) -> Result<T, String> {
         self.transaction(|| {
-            let _ = self.read_frames(0, 64)?;
-            self.send_raw(CMD_STATUS, &[])?;
-            let frame = self
-                .wait_for(|f| parse_status(f).is_some(), timeout_ms)?
-                .ok_or_else(|| "no status reply from the base station".to_string())?;
-            parse_status(&frame).ok_or_else(|| "malformed status reply".into())
+            self.read_frames(0, 64)?;
+            self.request_collecting(cmd, parse, timeout_ms, &mut Vec::new())?
+                .ok_or_else(|| format!("no {what} reply from the base station"))
         })
+    }
+
+    pub fn status(&self, timeout_ms: u32) -> Result<DeviceStatus, String> {
+        self.request(CMD_STATUS, parse_status, timeout_ms, "status")
     }
 
     pub fn audio_settings(&self, timeout_ms: u32) -> Result<AudioSettings, String> {
-        self.transaction(|| {
-            let _ = self.read_frames(0, 64)?;
-            self.send_raw(CMD_AUDIO_STATUS, &[])?;
-            let frame = self
-                .wait_for(|f| parse_audio_settings(f).is_some(), timeout_ms)?
-                .ok_or_else(|| "no audio settings reply from the base station".to_string())?;
-            parse_audio_settings(&frame).ok_or_else(|| "malformed audio settings reply".into())
-        })
+        self.request(CMD_AUDIO_STATUS, parse_audio_settings, timeout_ms, "audio settings")
     }
 
     pub fn ux_settings(&self, timeout_ms: u32) -> Result<UxSettings, String> {
-        self.transaction(|| {
-            let _ = self.read_frames(0, 64)?;
-            self.send_raw(CMD_UX_STATUS, &[])?;
-            let frame = self
-                .wait_for(|f| parse_ux_settings(f).is_some(), timeout_ms)?
-                .ok_or_else(|| "no display settings reply from the base station".to_string())?;
-            parse_ux_settings(&frame).ok_or_else(|| "malformed display settings reply".into())
-        })
+        self.request(CMD_UX_STATUS, parse_ux_settings, timeout_ms, "display settings")
     }
 
     /// Query status, audio, and display settings under one HID lock, appending
@@ -489,6 +404,7 @@ impl ArctisNovaPro {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsutil::TempDir;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
@@ -561,37 +477,6 @@ mod tests {
 
         fn path(&self) -> String {
             "mock".into()
-        }
-    }
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "coldsteel-hid-{}-{}-{}",
-                std::process::id(),
-                name,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl std::ops::Deref for TempDir {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
@@ -702,7 +587,7 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    let _lock = acquire_file_lock(&path).unwrap();
+                    let _lock = lock_file(&path).unwrap();
                     let current = active.fetch_add(1, Ordering::SeqCst) + 1;
                     max_active.fetch_max(current, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(50));

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,9 +13,11 @@ use crate::config::{
     config_dir, load_mixer_state, update_mixer_state, ChannelTargets, Channels, DialMode,
     MixerState, CHANNELS,
 };
+use crate::fsutil::write_atomic;
 use crate::sonar::SonarFx;
 use crate::device::ArctisNovaPro;
 use crate::mixer;
+pub use crate::native::{running_app_names, running_process_names};
 use crate::protocol::NOISE_MODES;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -262,27 +264,6 @@ pub fn validate_profile(profile: &mut Profile) -> Result<(), String> {
     Ok(())
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "profile.json".into());
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if let Err(first) = fs::rename(&tmp, path) {
-        if fs::remove_file(path).is_ok() {
-            fs::rename(&tmp, path).map_err(|e| format!("write {}: {e}", path.display()))?;
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("write {}: {first}", path.display()));
-        }
-    }
-    Ok(())
-}
-
 fn parse_profile(bytes: &[u8]) -> Result<Profile, String> {
     if bytes.len() > 256 * 1024 {
         return Err("profile file is too large".into());
@@ -385,26 +366,6 @@ pub fn export_profile(dir: &Path, name: &str) -> Result<String, String> {
     let mut body = serde_json::to_string_pretty(&profile).map_err(|e| e.to_string())?;
     body.push('\n');
     Ok(body)
-}
-
-/// Snapshot the current mixer state as a profile (used by CLI/web save).
-pub fn save_current_profile(
-    dir: &Path,
-    state_path: &Path,
-    name: &str,
-    description: &str,
-    matches: &[String],
-    anc: Option<&str>,
-    force: bool,
-) -> Result<String, String> {
-    let state = load_mixer_state(state_path);
-    let mut profile = Profile::from_mixer(name, &state);
-    profile.description = description.to_string();
-    profile.match_processes = matches.to_vec();
-    if let Some(anc) = anc {
-        profile.device.noise_control = Some(anc.to_string());
-    }
-    save_profile(dir, &mut profile, force)
 }
 
 pub fn assign_match(dir: &Path, name: &str, patterns: &[String]) -> Result<Profile, String> {
@@ -791,44 +752,22 @@ impl Default for ProfileWatcher {
 /// Foreground watcher: activate the first profile whose `match` pattern matches
 /// a running process; restore the pre-profile mixer snapshot when none match.
 pub fn watch_profiles(state_path: &Path) -> Result<(), String> {
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = state_path;
-        return Err("process matching is only implemented on Linux".into());
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        static STOP: AtomicBool = AtomicBool::new(false);
-        extern "C" fn handle_stop(_sig: libc::c_int) {
-            STOP.store(true, Ordering::Relaxed);
-        }
-
-        println!(
-            "Watching profiles in {} for matching processes (Ctrl+C to stop)",
-            profiles_dir().display()
-        );
-        STOP.store(false, Ordering::Relaxed);
-        let handler = handle_stop as *const () as libc::sighandler_t;
-        let old_term = unsafe { libc::signal(libc::SIGTERM, handler) };
-        let old_int = unsafe { libc::signal(libc::SIGINT, handler) };
-        let mut watcher = ProfileWatcher::new();
-        while !STOP.load(Ordering::Relaxed) {
-            for line in watcher.tick(state_path, None) {
-                eprintln!("coldsteel: {line}");
-            }
-            thread::sleep(WATCH_INTERVAL);
-        }
-        for line in watcher.finish(state_path) {
+    println!(
+        "Watching profiles in {} for matching processes (Ctrl+C to stop)",
+        profiles_dir().display()
+    );
+    let stop = crate::stop::on_terminate();
+    let mut watcher = ProfileWatcher::new();
+    while !stop.load(Ordering::Relaxed) {
+        for line in watcher.tick(state_path, None) {
             eprintln!("coldsteel: {line}");
         }
-        unsafe {
-            libc::signal(libc::SIGTERM, old_term);
-            libc::signal(libc::SIGINT, old_int);
-        }
-        Ok(())
+        thread::sleep(WATCH_INTERVAL);
     }
+    for line in watcher.finish(state_path) {
+        eprintln!("coldsteel: {line}");
+    }
+    Ok(())
 }
 
 // ------------------------------------------------- per-game matching
@@ -861,102 +800,6 @@ pub fn process_pattern_matches(pattern: &str, name: &str) -> bool {
     pi == p.len()
 }
 
-/// Lowercase process/exe names for GUI applications currently running
-/// (processes with DISPLAY or WAYLAND_DISPLAY), omitting ColdSteel/shell noise.
-pub fn running_app_names() -> Result<Vec<String>, String> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut names = Vec::new();
-        let entries = fs::read_dir("/proc").map_err(|e| format!("read /proc: {e}"))?;
-        for entry in entries.flatten() {
-            let Some(pid_str) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if !pid_str.chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            let env = fs::read(entry.path().join("environ")).unwrap_or_default();
-            let has_display = env.split(|b| *b == 0).any(|kv| {
-                kv.starts_with(b"WAYLAND_DISPLAY=") || kv.starts_with(b"DISPLAY=")
-            });
-            if !has_display {
-                continue;
-            }
-            let mut found = Vec::new();
-            if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
-                let comm = comm.trim().to_ascii_lowercase();
-                if !comm.is_empty() {
-                    found.push(comm);
-                }
-            }
-            if let Ok(exe) = fs::read_link(entry.path().join("exe")) {
-                if let Some(base) = exe.file_name().and_then(|n| n.to_str()) {
-                    found.push(base.to_ascii_lowercase());
-                }
-            }
-            for name in found {
-                if name.starts_with("coldsteel")
-                    || name.starts_with("parec")
-                    || name.starts_with("pw-")
-                    || name.starts_with("kwin")
-                    || name.starts_with("xdg-desktop")
-                    || name.starts_with("kded")
-                    || name.starts_with("plasmashell")
-                    || name == "pipewire"
-                    || name == "pulseaudio"
-                    || name == "spectacle"
-                {
-                    continue;
-                }
-                names.push(name);
-            }
-        }
-        names.sort();
-        names.dedup();
-        Ok(names)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Err("process matching is only implemented on Linux".into())
-    }
-}
-
-/// Lowercase process names currently visible: `/proc/<pid>/comm` and exe basename.
-pub fn running_process_names() -> Result<Vec<String>, String> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut names = Vec::new();
-        let entries = fs::read_dir("/proc").map_err(|e| format!("read /proc: {e}"))?;
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(pid_str) = file_name.to_str() else {
-                continue;
-            };
-            if !pid_str.chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
-                let comm = comm.trim().to_ascii_lowercase();
-                if !comm.is_empty() {
-                    names.push(comm);
-                }
-            }
-            if let Ok(exe) = fs::read_link(entry.path().join("exe")) {
-                if let Some(base) = exe.file_name().and_then(|n| n.to_str()) {
-                    names.push(base.to_ascii_lowercase());
-                }
-            }
-        }
-        names.sort();
-        names.dedup();
-        Ok(names)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Err("process matching is only implemented on Linux".into())
-    }
-}
-
 /// First profile (sorted by slug) with a match pattern matching any process name.
 pub fn find_matching_profile(dir: &Path, process_names: &[String]) -> Option<(String, Profile)> {
     for (slug, profile) in list_profiles(dir) {
@@ -974,37 +817,7 @@ pub fn find_matching_profile(dir: &Path, process_names: &[String]) -> Option<(St
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "coldsteel-profiles-{}-{}-{}",
-                std::process::id(),
-                name,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl std::ops::Deref for TempDir {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::fsutil::TempDir;
 
     fn temp_dir(name: &str) -> TempDir {
         TempDir::new(name)
@@ -1044,6 +857,8 @@ mod tests {
     fn slugify_and_patterns() {
         assert_eq!(slugify("My Game! 2026").unwrap(), "my-game-2026");
         assert!(slugify("!!!").is_err());
+        assert!(slugify("   ").is_err());
+        assert!(slugify(&"a".repeat(65)).is_err());
         assert!(process_pattern_matches("cs2", "cs2"));
         assert!(process_pattern_matches("cs*", "cs2.exe"));
         assert!(process_pattern_matches("*.exe", "game.exe"));
@@ -1076,6 +891,21 @@ mod tests {
         let mut p = sample_profile("Good");
         p.schema = 2;
         assert!(validate_profile(&mut p).is_err());
+        for edit in [
+            (|p| p.name = "bad\nname".into()) as fn(&mut Profile),
+            |p| p.match_processes = vec!["../evil".into()],
+            |p| p.device.noise_control = Some("loud".into()),
+            |p| p.device.mic_gain = Some(0),
+        ] {
+            let mut p = sample_profile("Good");
+            edit(&mut p);
+            assert!(validate_profile(&mut p).is_err(), "should reject {p:?}");
+        }
+        let mut p = sample_profile("  Good  ");
+        p.match_processes = vec!["CS2.EXE".into(), " cs2.exe ".into(), "  Steam_App* ".into()];
+        validate_profile(&mut p).unwrap();
+        assert_eq!(p.name, "Good");
+        assert_eq!(p.match_processes, vec!["cs2.exe", "steam_app*"]);
     }
 
     #[test]
@@ -1102,6 +932,9 @@ mod tests {
         assert_eq!(load_profile(&dir, "ranked-cs2-copy").unwrap().1.name, "Ranked CS2 Copy");
         assert!(import_profile(&dir, &source, None, false).is_err());
         assert!(import_profile(&dir, &source, None, true).is_ok());
+        let bad = dir.join("bad.txt");
+        fs::write(&bad, b"{not json").unwrap();
+        assert!(import_profile(&dir, &bad, None, false).is_err());
 
         delete_profile(&dir, "ranked-cs2-copy").unwrap();
         assert_eq!(list_profiles(&dir).len(), 2);
@@ -1117,6 +950,27 @@ mod tests {
         let found = find_matching_profile(&dir, &["Firefox".into(), "Game.EXE".into()]).unwrap();
         assert_eq!(found.0, "shooter");
         assert!(find_matching_profile(&dir, &["firefox".into()]).is_none());
+    }
+
+    #[test]
+    fn sound_settings_survive_save_load_and_apply() {
+        let dir = temp_dir("sonar");
+        let state_path = dir.join("state").join("mixer.json");
+        let mut state = MixerState { dial_mode: DialMode::Volume, ..Default::default() };
+        state.sonar.game.bass = 3.5;
+        state.sonar.game.spatial = true;
+        state.sonar.game.spatial_distance = 2.0;
+        state.sonar.game.spatial_immersion = 0.75;
+        state.sonar.game.filters[0].gain = -2.5;
+        state.sonar.game.filters[1].enabled = false;
+        let mut p = Profile::from_mixer("Night Mode", &state);
+        save_profile(&dir, &mut p, false).unwrap();
+        let (_, loaded) = load_profile(&dir, "Night Mode").unwrap();
+        assert_eq!(loaded.mixer.sonar, state.sonar);
+        let applied = apply_profile_mixer(&state_path, &loaded).unwrap();
+        assert_eq!(applied.sonar, state.sonar);
+        assert_eq!(applied.dial_mode, DialMode::Volume);
+        assert_eq!(load_mixer_state(&state_path).sonar, state.sonar);
     }
 
     #[test]

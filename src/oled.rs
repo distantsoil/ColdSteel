@@ -329,46 +329,13 @@ pub fn load_pbm(path: &Path) -> Result<Bitmap, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::fsutil::TempDir;
 
-    struct TempFile {
-        dir: PathBuf,
-        path: PathBuf,
-    }
-
-    impl TempFile {
-        fn new(name: &str, bytes: &[u8]) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "coldsteel-test-{}-{}-{}",
-                std::process::id(),
-                name,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            let path = dir.join(name);
-            fs::write(&path, bytes).unwrap();
-            Self { dir, path }
-        }
-    }
-
-    impl std::ops::Deref for TempFile {
-        type Target = std::path::Path;
-        fn deref(&self) -> &Self::Target {
-            &self.path
-        }
-    }
-
-    impl Drop for TempFile {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    fn temp_file(name: &str, bytes: &[u8]) -> TempFile {
-        TempFile::new(name, bytes)
+    fn load(bytes: &[u8]) -> Result<Bitmap, String> {
+        let dir = TempDir::new("pbm");
+        let path = dir.join("image.pbm");
+        fs::write(&path, bytes).unwrap();
+        load_pbm(&path)
     }
 
     #[test]
@@ -422,15 +389,13 @@ mod tests {
 
     #[test]
     fn loads_pbm_p1_with_comment_and_packed_digits() {
-        let path = temp_file("p1.pbm", b"P1\n# comment\n3 2\n1 0 1\n0 1 0\n");
-        let bitmap = load_pbm(&path).unwrap();
+        let bitmap = load(b"P1\n# comment\n3 2\n1 0 1\n0 1 0\n").unwrap();
         assert_eq!(bitmap.get_pixel(0, 0), 1);
         assert_eq!(bitmap.get_pixel(1, 0), 0);
         assert_eq!(bitmap.get_pixel(2, 0), 1);
         assert_eq!(bitmap.get_pixel(1, 1), 1);
 
-        let path = temp_file("p1-packed.pbm", b"P1\n3 2\n101010\n");
-        let bitmap = load_pbm(&path).unwrap();
+        let bitmap = load(b"P1\n3 2\n101010\n").unwrap();
         assert_eq!(bitmap.get_pixel(0, 0), 1);
         assert_eq!(bitmap.get_pixel(1, 0), 0);
         assert_eq!(bitmap.get_pixel(2, 1), 0);
@@ -438,8 +403,7 @@ mod tests {
 
     #[test]
     fn loads_pbm_p4_padding_and_clips() {
-        let path = temp_file("p4.pbm", b"P4\n9 2\n\x80\x80\x40\x00");
-        let bitmap = load_pbm(&path).unwrap();
+        let bitmap = load(b"P4\n9 2\n\x80\x80\x40\x00").unwrap();
         assert_eq!(bitmap.get_pixel(0, 0), 1);
         assert_eq!(bitmap.get_pixel(8, 0), 1);
         assert_eq!(bitmap.get_pixel(1, 1), 1);
@@ -447,16 +411,13 @@ mod tests {
 
         let mut big = b"P4\n200 100\n".to_vec();
         big.extend(vec![0u8; 25 * 100]);
-        let path = temp_file("big.pbm", &big);
-        let bitmap = load_pbm(&path).unwrap();
+        let bitmap = load(&big).unwrap();
         assert_eq!((bitmap.width, bitmap.height), (WIDTH, HEIGHT));
     }
 
     #[test]
     fn rejects_bad_pbm() {
-        let path = temp_file("bad.pbm", b"P2\n1 1\n0\n");
-        assert!(load_pbm(&path).is_err());
-        let path = temp_file("short.pbm", b"P4\n9 2\n\x80");
-        assert!(load_pbm(&path).is_err());
+        assert!(load(b"P2\n1 1\n0\n").is_err());
+        assert!(load(b"P4\n9 2\n\x80").is_err());
     }
 }

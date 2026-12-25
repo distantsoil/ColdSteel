@@ -1,0 +1,181 @@
+# Signs coldsteel.exe, its uninstaller and its installer, then installs the result to check it.
+#
+# production: Azure Artifact Signing, for release tags. Setup: docs/windows-signing.md.
+# otherwise:  a throwaway certificate, so every push proves these steps without spending
+#             signatures. Nothing is uploaded then.
+name: sign-windows
+
+on:
+  workflow_call:
+    inputs:
+      production:
+        type: boolean
+        default: false
+
+jobs:
+  sign:
+    runs-on: windows-latest
+    environment: ${{ inputs.production && 'release' || '' }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check the signing settings
+        if: inputs.production
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          ARTIFACT_SIGNING_PUBLISHER: ${{ vars.ARTIFACT_SIGNING_PUBLISHER }}
+        run: |
+          $names = 'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID', 'ARTIFACT_SIGNING_ENDPOINT',
+            'ARTIFACT_SIGNING_ACCOUNT', 'ARTIFACT_SIGNING_PROFILE', 'ARTIFACT_SIGNING_PUBLISHER'
+          $missing = $names | Where-Object { -not [Environment]::GetEnvironmentVariable($_) }
+          if ($missing) { throw "not set (see docs/windows-signing.md): $($missing -join ', ')" }
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: coldsteel-windows-x86_64.exe
+          path: unsigned
+
+      # Without a SignTool setting, Inno Setup writes the uninstaller to a folder and stops,
+      # and uses that file once it is signed. So nothing but the signing action needs Azure.
+      - name: Collect the files to sign
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --yes --no-progress }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches.Groups[1].Value
+          New-Item -ItemType Directory -Force sign, uninstaller, dist | Out-Null
+          Copy-Item unsigned\coldsteel-windows-x86_64.exe sign\coldsteel.exe
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+          "VERSION=$version" >> $env:GITHUB_ENV
+          & $iscc "/DAppVersion=$version" "/DBinary=$PWD\sign\coldsteel.exe" "/DUninstallerDir=$PWD\uninstaller" packaging\windows\coldsteel.iss
+          "Inno Setup exit code: $LASTEXITCODE (it stops here for the uninstaller to be signed)"
+          $uninstaller = @(Get-ChildItem uninstaller -File)
+          if ($uninstaller.Count -ne 1) { throw "expected one uninstaller to sign, found $($uninstaller.Count)" }
+          Copy-Item $uninstaller[0].FullName sign\uninstaller.exe
+          exit 0
+
+      - name: Create a throwaway certificate
+        if: ${{ !inputs.production }}
+        run: |
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=ColdSteel CI test' -CertStoreLocation Cert:\LocalMachine\My
+          Export-Certificate -Cert $cert -FilePath "$env:RUNNER_TEMP\test.cer" | Out-Null
+          Import-Certificate -FilePath "$env:RUNNER_TEMP\test.cer" -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+          "TEST_CERT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
+      - name: Azure login
+        if: inputs.production
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign the app and uninstaller
+        if: inputs.production
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\sign\coldsteel.exe
+            ${{ github.workspace }}\sign\uninstaller.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          # Use only the Azure CLI session from the login step.
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+      - name: Sign the app and uninstaller (test)
+        if: ${{ !inputs.production }}
+        run: |
+          $cert = Get-Item "Cert:\LocalMachine\My\$env:TEST_CERT"
+          Set-AuthenticodeSignature -Certificate $cert -HashAlgorithm SHA256 -FilePath sign\coldsteel.exe, sign\uninstaller.exe | Out-Host
+
+      - name: Build the installer from the signed files
+        run: |
+          Copy-Item sign\uninstaller.exe (Get-ChildItem uninstaller -File)[0].FullName
+          & $env:ISCC "/DAppVersion=$env:VERSION" "/DBinary=$PWD\sign\coldsteel.exe" "/DUninstallerDir=$PWD\uninstaller" packaging\windows\coldsteel.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed: $LASTEXITCODE" }
+          Copy-Item sign\coldsteel.exe dist\coldsteel-windows-x86_64.exe
+      - name: Sign the installer
+        if: inputs.production
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\dist\coldsteel-windows-x86_64-setup.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          # Use only the Azure CLI session from the login step.
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+      - name: Sign the installer (test)
+        if: ${{ !inputs.production }}
+        run: |
+          $cert = Get-Item "Cert:\LocalMachine\My\$env:TEST_CERT"
+          Set-AuthenticodeSignature -Certificate $cert -HashAlgorithm SHA256 -FilePath dist\coldsteel-windows-x86_64-setup.exe | Out-Host
+      - name: Sign out of Azure
+        if: always() && inputs.production
+        run: |
+          az logout
+          Remove-Item -Recurse -Force "$HOME\.azure" -ErrorAction Ignore
+          exit 0
+
+      - name: Check the signatures, installed files included
+        env:
+          PRODUCTION: ${{ inputs.production }}
+          PUBLISHER: ${{ inputs.production && vars.ARTIFACT_SIGNING_PUBLISHER || 'ColdSteel CI test' }}
+        run: |
+          function Check($path) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $path
+            if ($sig.Status -ne 'Valid') { throw "${path}: $($sig.Status) $($sig.StatusMessage)" }
+            $name = $sig.SignerCertificate.GetNameInfo('SimpleName', $false)
+            if ($name -cne $env:PUBLISHER) { throw "${path}: signed by '$name', expected '$env:PUBLISHER'" }
+            if ($env:PRODUCTION -eq 'true' -and -not $sig.TimeStamperCertificate) { throw "${path}: no timestamp" }
+            "ok: $path, signed by $name"
+          }
+          function Run($path) {
+            $process = Start-Process $path -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+            if ($process.ExitCode -ne 0) { throw "${path}: exit code $($process.ExitCode)" }
+          }
+          $dir = "$env:LOCALAPPDATA\Programs\ColdSteel"
+          Check "$PWD\dist\coldsteel-windows-x86_64.exe"
+          Check "$PWD\dist\coldsteel-windows-x86_64-setup.exe"
+          Run "$PWD\dist\coldsteel-windows-x86_64-setup.exe"
+          Check "$dir\coldsteel.exe"
+          Check "$dir\unins000.exe"
+          $out = & "$dir\coldsteel.exe" --version | Out-String
+          if ($LASTEXITCODE -ne 0 -or -not $out.Contains($env:VERSION)) { throw "--version: $out" }
+          Run "$dir\unins000.exe"
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.production
+        with:
+          name: signed-windows
+          path: dist
+          if-no-files-found: error
+          retention-days: 7

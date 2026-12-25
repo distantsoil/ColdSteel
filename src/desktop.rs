@@ -1,5 +1,6 @@
 //! Desktop integration settings: tray autostart entry and desktop config file.
 
+#[cfg(target_os = "linux")]
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use crate::config::config_dir;
+use crate::fsutil::write_atomic;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -17,6 +19,10 @@ pub struct DesktopConfig {
     pub autostart_enabled: bool,
     pub gamesense_enabled: bool,
     pub gamesense_port: u16,
+    pub web_panel_enabled: bool,
+    pub web_panel_port: u16,
+    /// Let paired devices on the local network use the web panel.
+    pub web_panel_lan: bool,
     pub chatmix_reporting: bool,
     pub sonar_icon: bool,
 }
@@ -28,6 +34,9 @@ impl Default for DesktopConfig {
             autostart_enabled: false,
             gamesense_enabled: false,
             gamesense_port: 27301,
+            web_panel_enabled: false,
+            web_panel_port: 8787,
+            web_panel_lan: false,
             chatmix_reporting: true,
             sonar_icon: true,
         }
@@ -45,53 +54,10 @@ pub fn load_config() -> DesktopConfig {
         .unwrap_or_default()
 }
 
-fn write_atomic(path: &Path, body: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "desktop.json".into());
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if let Err(first) = fs::rename(&tmp, path) {
-        // Windows cannot replace an existing destination with rename; retry.
-        if fs::remove_file(path).is_ok() {
-            fs::rename(&tmp, path).map_err(|e| format!("write {}: {e}", path.display()))?;
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("write {}: {first}", path.display()));
-        }
-    }
-    Ok(())
-}
-
 pub fn save_config(cfg: &DesktopConfig) -> Result<(), String> {
     let mut body = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     body.push('\n');
     write_atomic(&config_path(), body.as_bytes())
-}
-
-#[cfg_attr(windows, allow(dead_code))]
-fn home_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        env::var("USERPROFILE")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| env::var("HOME").ok().filter(|s| !s.is_empty()))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-    }
-    #[cfg(not(windows))]
-    {
-        env::var("HOME")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-    }
 }
 
 pub fn autostart_path() -> PathBuf {
@@ -103,7 +69,7 @@ pub fn autostart_path() -> PathBuf {
             .ok()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| home_dir().join(".config"));
+            .unwrap_or_else(|| crate::fsutil::home_dir().unwrap_or_default().join(".config"));
         base.join("autostart").join("coldsteel.desktop")
     }
     #[cfg(windows)]
@@ -112,7 +78,8 @@ pub fn autostart_path() -> PathBuf {
     }
     #[cfg(target_os = "macos")]
     {
-        home_dir()
+        crate::fsutil::home_dir()
+            .unwrap_or_default()
             .join("Library")
             .join("LaunchAgents")
             .join("com.coldsteel.app.plist")
@@ -150,7 +117,7 @@ pub fn autostart_entry(exe: &Path) -> String {
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub fn windows_autostart_entry(exe: &Path) -> String {
     // HKCU Run value; reg.exe is Unicode-aware so non-ASCII install paths work.
-    format!("\"{}\" gui", exe.to_string_lossy())
+    format!("\"{}\" gui --tray", exe.to_string_lossy())
 }
 
 fn xml_escape(text: &str) -> String {
@@ -168,7 +135,7 @@ pub fn macos_autostart_entry(exe: &Path) -> String {
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
 <plist version=\"1.0\">\n<dict>\n\
   <key>Label</key><string>com.coldsteel.app</string>\n\
-  <key>ProgramArguments</key>\n  <array>\n    <string>{exe}</string>\n    <string>gui</string>\n  </array>\n\
+  <key>ProgramArguments</key>\n  <array>\n    <string>{exe}</string>\n    <string>gui</string>\n    <string>--tray</string>\n  </array>\n\
   <key>RunAtLoad</key><true/>\n\
 </dict>\n</plist>\n"
     )
@@ -281,38 +248,7 @@ pub fn autostart_is_enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = env::temp_dir().join(format!(
-                "coldsteel-desktop-{}-{}-{}",
-                std::process::id(),
-                name,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl std::ops::Deref for TempDir {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::fsutil::TempDir;
 
     fn temp_dir(name: &str) -> TempDir {
         TempDir::new(name)
@@ -336,11 +272,11 @@ mod tests {
         let win = windows_autostart_entry(Path::new(r"C:\Program Files\Cold Steel\coldsteel.exe"));
         assert_eq!(
             win,
-            r#""C:\Program Files\Cold Steel\coldsteel.exe" gui"#
+            r#""C:\Program Files\Cold Steel\coldsteel.exe" gui --tray"#
         );
         let mac = macos_autostart_entry(Path::new("/Applications/Cold & Steel/coldsteel"));
         assert!(mac.contains("<string>/Applications/Cold &amp; Steel/coldsteel</string>"));
-        assert!(mac.contains("<string>gui</string>"));
+        assert!(mac.contains("<string>gui</string>\n    <string>--tray</string>"));
         assert!(mac.contains("<key>RunAtLoad</key><true/>"));
     }
 

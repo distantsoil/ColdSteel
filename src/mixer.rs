@@ -1,11 +1,14 @@
-//! PipeWire mixer graph and the ChatMix/output-volume dial daemon.
+//! PipeWire mixer graph and the ChatMix/output-volume dial daemon. On Windows
+//! and macOS the same daemon drives per-app volumes through `native::AppMixer`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,6 +18,17 @@ use crate::config::{
     CHANNELS,
 };
 use crate::device::{ArctisNovaPro, DeviceReadings};
+#[cfg(target_os = "linux")]
+use crate::fsutil::find_in_path;
+pub use crate::fsutil::now_ms;
+use crate::fsutil::{open_lock_file, write_atomic};
+#[cfg(target_os = "linux")]
+use crate::native::{move_stream, pactl_json, run_ok, sink_index_map};
+pub use crate::native::{
+    get_default_sink, get_default_source, get_sink_volume, get_source_volume,
+    list_playback_streams, list_sinks, list_sources, set_default_sink, set_default_source,
+    set_sink_volume, set_source_volume,
+};
 use crate::profiles::ProfileWatcher;
 use crate::protocol::{AudioSettings, DeviceStatus, Event, UxSettings};
 use crate::sonar::ChannelFx;
@@ -37,6 +51,16 @@ pub const OUT_NAMES: [(&str, &str); 4] = [
     ("media", "coldsteel_media_out"),
     ("aux", "coldsteel_aux_out"),
 ];
+
+pub const NO_OUTPUTS: &str = if cfg!(target_os = "linux") {
+    "pactl found no output sinks; is PipeWire running?"
+} else {
+    "no audio output device found"
+};
+
+/// EQ, spatial audio, noise suppression and per-channel outputs need PipeWire.
+pub const HAS_EFFECTS: bool = cfg!(target_os = "linux");
+pub const NO_EFFECTS: &str = "Channel EQ, spatial audio, microphone effects and per-channel outputs need the Linux mixer. Headset EQ on the Engine page works here.";
 
 const DIAL_MIN_INTERVAL: Duration = Duration::from_millis(60);
 const STREAM_SCAN: Duration = Duration::from_millis(500);
@@ -570,53 +594,16 @@ context.modules = [\n\
 
 // -------------------------------------------------------- host commands
 
-fn run_command(args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new(args[0])
-        .args(&args[1..])
-        .output()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                format!("required command not found: {}", args[0])
-            } else {
-                format!("{}: {e}", args[0])
-            }
-        })
-}
-
-fn run_ok(args: &[&str]) -> Result<String, String> {
-    let out = run_command(args)?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let suffix = if detail.is_empty() {
-            String::new()
-        } else {
-            format!(": {detail}")
-        };
-        Err(format!(
-            "{} failed ({}){suffix}",
-            args.join(" "),
-            out.status.code().unwrap_or(-1)
-        ))
-    }
-}
-
-pub fn list_sinks() -> Result<Vec<String>, String> {
-    let out = run_ok(&["pactl", "list", "short", "sinks"])?;
-    Ok(out
-        .lines()
-        .filter_map(|line| {
-            let mut cols = line.split('\t');
-            cols.nth(1).filter(|s| !s.is_empty()).map(|s| s.to_string())
-        })
-        .collect())
+/// Windows and macOS name devices for people, e.g. "Speakers (Arctis Nova Pro)".
+fn is_arctis_device_name(name: &str) -> bool {
+    cfg!(not(target_os = "linux")) && name.contains("Arctis ")
 }
 
 pub fn is_arctis_sink(name: &str) -> bool {
-    name.starts_with("alsa_output.")
-        && !name.ends_with(".monitor")
-        && (name.contains("SteelSeries_Arctis") || name.contains("Arctis_"))
+    is_arctis_device_name(name)
+        || (name.starts_with("alsa_output.")
+            && !name.ends_with(".monitor")
+            && (name.contains("SteelSeries_Arctis") || name.contains("Arctis_")))
 }
 
 pub fn is_coldsteel_sink(name: &str) -> bool {
@@ -678,23 +665,7 @@ pub fn pick_sticky_output_sink(
     pick_output_sink(sinks, default)
 }
 
-pub fn get_default_sink() -> Option<String> {
-    let out = run_command(&["pactl", "get-default-sink"]).ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value)
-    }
-}
-
-pub fn set_default_sink(name: &str) -> Result<(), String> {
-    run_ok(&["pactl", "set-default-sink", name]).map(|_| ())
-}
-
+#[cfg(target_os = "linux")]
 pub fn node_ids(names: &[&str]) -> Result<HashMap<String, u32>, String> {
     if names.is_empty() {
         return Ok(HashMap::new());
@@ -717,16 +688,11 @@ pub fn node_ids(names: &[&str]) -> Result<HashMap<String, u32>, String> {
     Ok(found)
 }
 
+#[cfg(target_os = "linux")]
 pub fn set_node_volume(node_id: u32, percent: u8) -> Result<(), String> {
     let value = percent.min(100) as f32 / 100.0;
     run_ok(&["wpctl", "set-volume", &node_id.to_string(), &format!("{value:.2}")])
         .map(|_| ())
-}
-
-/// Set the selected hardware sink volume (used when the dial is in volume mode).
-pub fn set_sink_volume(sink: &str, percent: u8) -> Result<(), String> {
-    let value = format!("{}%", percent.min(100));
-    run_ok(&["pactl", "set-sink-volume", sink, &value]).map(|_| ())
 }
 
 pub fn parse_pactl_percent(text: &str) -> Option<u8> {
@@ -738,46 +704,14 @@ pub fn parse_pactl_percent(text: &str) -> Option<u8> {
     })
 }
 
-pub fn get_sink_volume(sink: &str) -> Option<u8> {
-    let out = run_command(&["pactl", "get-sink-volume", sink]).ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_pactl_percent(&String::from_utf8_lossy(&out.stdout))
-}
-
-pub fn set_source_volume(source: &str, percent: u8) -> Result<(), String> {
-    let value = format!("{}%", percent.min(100));
-    run_ok(&["pactl", "set-source-volume", source, &value]).map(|_| ())
-}
-
-pub fn get_source_volume(source: &str) -> Option<u8> {
-    let out = run_command(&["pactl", "get-source-volume", source]).ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_pactl_percent(&String::from_utf8_lossy(&out.stdout))
-}
-
-pub fn list_sources() -> Result<Vec<String>, String> {
-    let out = run_ok(&["pactl", "list", "short", "sources"])?;
-    Ok(out
-        .lines()
-        .filter_map(|line| {
-            let mut cols = line.split('\t');
-            cols.nth(1).filter(|s| !s.is_empty()).map(|s| s.to_string())
-        })
-        .filter(|name| !is_monitor_source(name) && !name.starts_with("coldsteel_"))
-        .collect())
-}
-
 pub fn is_monitor_source(name: &str) -> bool {
     name.ends_with(".monitor")
 }
 
 pub fn is_arctis_source(name: &str) -> bool {
-    name.starts_with("alsa_input.")
-        && (name.contains("SteelSeries_Arctis") || name.contains("Arctis_"))
+    is_arctis_device_name(name)
+        || (name.starts_with("alsa_input.")
+            && (name.contains("SteelSeries_Arctis") || name.contains("Arctis_")))
 }
 
 /// Prefer the Arctis mic, then a real non-ColdSteel default source, then the first source.
@@ -829,23 +763,6 @@ pub fn detect_hardware_source() -> Result<Option<String>, String> {
     Ok(list_sources()?.into_iter().find(|name| is_arctis_source(name)))
 }
 
-pub fn get_default_source() -> Option<String> {
-    let out = run_command(&["pactl", "get-default-source"]).ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value)
-    }
-}
-
-pub fn set_default_source(name: &str) -> Result<(), String> {
-    run_ok(&["pactl", "set-default-source", name]).map(|_| ())
-}
-
 pub fn channel_for_sink(name: &str) -> Option<&'static str> {
     SINK_NAMES
         .iter()
@@ -861,24 +778,6 @@ pub struct StreamInfo {
     pub name: String,
     /// Stable routing key: process binary, else application name; None when unknown.
     pub app_key: Option<String>,
-}
-
-fn pactl_json(kind: &str) -> Result<Value, String> {
-    let out = run_ok(&["pactl", "-f", "json", "list", kind])?;
-    serde_json::from_str(&out).map_err(|_| format!("pactl list {kind} returned invalid JSON"))
-}
-
-pub fn sink_index_map() -> Result<HashMap<u32, String>, String> {
-    let value = pactl_json("sinks")?;
-    let mut map = HashMap::new();
-    if let Some(array) = value.as_array() {
-        for sink in array {
-            if let (Some(index), Some(name)) = (sink["index"].as_u64(), sink["name"].as_str()) {
-                map.insert(index as u32, name.to_string());
-            }
-        }
-    }
-    Ok(map)
 }
 
 pub fn parse_playback_streams(inputs: &Value, sinks: &HashMap<u32, String>) -> Vec<StreamInfo> {
@@ -929,25 +828,7 @@ pub fn parse_playback_streams(inputs: &Value, sinks: &HashMap<u32, String>) -> V
     streams
 }
 
-pub fn list_playback_streams() -> Result<Vec<StreamInfo>, String> {
-    let sinks = sink_index_map()?;
-    let inputs = pactl_json("sink-inputs")?;
-    Ok(parse_playback_streams(&inputs, &sinks))
-}
-
-pub fn move_stream(index: u32, sink: &str) -> Result<(), String> {
-    if !is_coldsteel_sink(sink) {
-        return Err("apps can only be moved onto a ColdSteel channel".into());
-    }
-    run_ok(&[
-        "pactl",
-        "move-sink-input",
-        &index.to_string(),
-        sink,
-    ])
-    .map(|_| ())
-}
-
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn plan_app_route_moves(
     streams: &[StreamInfo],
     routes: &BTreeMap<String, String>,
@@ -977,12 +858,14 @@ pub fn mixer_mic_source() -> Option<String> {
             return Some(default);
         }
     }
+    #[cfg(target_os = "linux")]
     if source_present("coldsteel_mic") {
         return Some("coldsteel_mic".into());
     }
     detect_hardware_source().ok().flatten()
 }
 
+#[cfg(target_os = "linux")]
 fn source_present(name: &str) -> bool {
     run_ok(&["pactl", "list", "short", "sources"])
         .ok()
@@ -992,37 +875,13 @@ fn source_present(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "linux")]
 fn require_commands() -> Result<(), String> {
     for cmd in ["pipewire", "pactl", "wpctl", "pw-dump", "pw-cli"] {
-        let found = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .map(|dir| dir.join(cmd))
-            .any(|path| path.is_file());
-        if !found {
+        if find_in_path(cmd).is_none() {
             return Err(format!(
                 "required command not found: {cmd} (install PipeWire + pipewire-pulse + wireplumber)"
             ));
-        }
-    }
-    Ok(())
-}
-
-pub fn write_pipewire_config(spec: &GraphSpec, path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let body = render_graph(spec)?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "pipewire.conf".into());
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if let Err(first) = fs::rename(&tmp, path) {
-        if fs::remove_file(path).is_ok() {
-            fs::rename(&tmp, path).map_err(|e| format!("write {}: {e}", path.display()))?;
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("write {}: {first}", path.display()));
         }
     }
     Ok(())
@@ -1062,7 +921,7 @@ pub fn set_target(state_path: &Path, sink: Option<&str>) -> Result<MixerState, S
     if let Some(sink) = sink {
         let available = selectable_sinks()?;
         if available.is_empty() {
-            return Err("pactl found no output sinks; is PipeWire running?".into());
+            return Err(NO_OUTPUTS.into());
         }
         if is_coldsteel_sink(sink) {
             return Err("refusing to target a ColdSteel mixer sink (feedback loop)".into());
@@ -1089,7 +948,7 @@ pub fn set_channel_target(
     if let Some(sink) = sink {
         let available = selectable_sinks()?;
         if available.is_empty() {
-            return Err("pactl found no output sinks; is PipeWire running?".into());
+            return Err(NO_OUTPUTS.into());
         }
         if is_coldsteel_sink(sink) {
             return Err("refusing to target a ColdSteel mixer sink (feedback loop)".into());
@@ -1240,11 +1099,13 @@ pub fn check_state() -> Result<CheckState, String> {
     let state_path = mixer_state_path();
     let state = load_mixer_state(&state_path);
     let sinks = list_sinks()?;
+    // Windows and macOS have no virtual sinks: channels exist while the daemon does.
+    let daemon = cfg!(not(target_os = "linux")) && daemon_running();
     let mut running_channels = HashMap::new();
     for channel in CHANNELS {
         running_channels.insert(
             channel.to_string(),
-            sinks.contains(&sink_name(channel)),
+            daemon || sinks.contains(&sink_name(channel)),
         );
     }
     let running = running_channels.values().any(|&v| v);
@@ -1261,6 +1122,15 @@ pub fn check_state() -> Result<CheckState, String> {
     let target_volume = target.as_deref().and_then(get_sink_volume);
     let mic_source = mixer_mic_source();
     let mic_volume = mic_source.as_deref().and_then(get_source_volume);
+    let mut streams = list_playback_streams().unwrap_or_default();
+    if cfg!(not(target_os = "linux")) {
+        for stream in &mut streams {
+            stream.channel = stream
+                .app_key
+                .as_ref()
+                .and_then(|key| state.app_routes.get(key).cloned());
+        }
+    }
     Ok(CheckState {
         state,
         running,
@@ -1273,7 +1143,7 @@ pub fn check_state() -> Result<CheckState, String> {
         mic_source,
         mic_volume,
         sources: list_sources().unwrap_or_default(),
-        streams: list_playback_streams().unwrap_or_default(),
+        streams,
     })
 }
 
@@ -1305,13 +1175,6 @@ impl DeviceCache {
 
 pub fn device_cache_path() -> PathBuf {
     config_dir().join("device-cache.json")
-}
-
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 pub fn read_device_cache(path: &Path) -> Option<DeviceCache> {
@@ -1348,25 +1211,7 @@ pub fn read_device_cache(path: &Path) -> Option<DeviceCache> {
 }
 
 pub fn write_device_cache(path: &Path, cache: &DeviceCache) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let body = serde_json::to_vec(cache).map_err(|e| e.to_string())?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "device-cache.json".into());
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if let Err(first) = fs::rename(&tmp, path) {
-        if fs::remove_file(path).is_ok() {
-            fs::rename(&tmp, path).map_err(|e| format!("write {}: {e}", path.display()))?;
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("write {}: {first}", path.display()));
-        }
-    }
-    Ok(())
+    write_atomic(path, &serde_json::to_vec(cache).map_err(|e| e.to_string())?)
 }
 
 pub fn remove_device_cache(path: &Path) {
@@ -1382,66 +1227,32 @@ pub fn pid_alive(pid: u32) -> bool {
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-#[cfg(not(unix))]
-pub fn pid_alive(_pid: u32) -> bool {
-    false
+/// Whether `mix run` (or the window hosting the mixer) is alive.
+pub fn daemon_running() -> bool {
+    let Ok(file) = open_daemon_lock() else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
 }
 
-/// Whether `mix run` is alive; cheap on Linux, falls back to PipeWire state.
-pub fn daemon_running() -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let lock_path = config_dir().join("mixer.lock");
-        let Ok(file) = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-        else {
-            return false;
-        };
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            unsafe {
-                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
-            }
-            return false;
-        }
-        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
-            return true;
-        }
-        // Unusual lock error: fall back to probing PipeWire nodes.
-        check_state().map(|state| state.running).unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+fn open_daemon_lock() -> Result<fs::File, String> {
+    open_lock_file(&config_dir().join("mixer.lock"))
 }
 
 /// True when the process that published the cache still owns the device.
 pub fn cache_owner_alive(pid: u32) -> bool {
     #[cfg(unix)]
-    {
-        if pid > 0 {
-            pid_alive(pid)
-        } else {
-            daemon_running()
-        }
+    if pid > 0 {
+        return pid_alive(pid);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
+    // Only the daemon publishes the cache, so its lock answers for any pid.
+    let _ = pid;
+    daemon_running()
 }
 
 // ------------------------------------------------------------- daemon
 
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(not(unix), allow(dead_code))]
 enum PendingDial {
     Chatmix { game: u8, chat: u8 },
     Volume { raw: u8 },
@@ -1455,18 +1266,24 @@ fn graph_fields_differ(old: &MixerState, new: &MixerState) -> bool {
         || old.app_routes != new.app_routes
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 pub struct MixerDaemon {
     state_path: PathBuf,
+    #[cfg(target_os = "linux")]
     conf_path: PathBuf,
     target_override: Option<String>,
     state: MixerState,
     last_content: Option<Vec<u8>>,
+    #[cfg(target_os = "linux")]
     child: Option<Child>,
+    #[cfg(not(target_os = "linux"))]
+    engine: Option<crate::native::AppMixer>,
+    #[cfg(target_os = "linux")]
     ids: HashMap<String, u32>,
     target: Option<String>,
     graph_key: Option<String>,
+    #[cfg(target_os = "linux")]
     want_mic: bool,
+    #[cfg(target_os = "linux")]
     mic_source: Option<String>,
     device: Option<ArctisNovaPro>,
     next_device_open: Instant,
@@ -1477,15 +1294,17 @@ pub struct MixerDaemon {
     last_device_error: String,
     last_reporting_assert: Instant,
     profiles: ProfileWatcher,
+    #[cfg(target_os = "linux")]
     upmixed_streams: Vec<u32>,
+    #[cfg(target_os = "linux")]
     seen_streams: Vec<u32>,
     last_stream_scan: Instant,
     last_setup_scan: Instant,
-    state_meta: Option<(u64, SystemTime)>,
+    state_meta: Option<(u64, std::time::SystemTime)>,
+    #[cfg(target_os = "linux")]
     warned_missing_rnnoise: bool,
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 impl MixerDaemon {
     pub fn new(
         state_path: Option<PathBuf>,
@@ -1493,7 +1312,10 @@ impl MixerDaemon {
         target_override: Option<String>,
     ) -> Self {
         let state_path = state_path.unwrap_or_else(mixer_state_path);
+        #[cfg(target_os = "linux")]
         let conf_path = conf_path.unwrap_or_else(|| config_dir().join("pipewire.conf"));
+        #[cfg(not(target_os = "linux"))]
+        let _ = conf_path;
         let cache_path = device_cache_path();
         let state = load_mixer_state(&state_path);
         let state_meta = fs::metadata(&state_path)
@@ -1502,15 +1324,22 @@ impl MixerDaemon {
         let last_content = fs::read(&state_path).ok();
         Self {
             state_path,
+            #[cfg(target_os = "linux")]
             conf_path,
             target_override,
             state,
             last_content,
+            #[cfg(target_os = "linux")]
             child: None,
+            #[cfg(not(target_os = "linux"))]
+            engine: None,
+            #[cfg(target_os = "linux")]
             ids: HashMap::new(),
             target: None,
             graph_key: None,
+            #[cfg(target_os = "linux")]
             want_mic: false,
+            #[cfg(target_os = "linux")]
             mic_source: None,
             device: None,
             next_device_open: Instant::now(),
@@ -1525,13 +1354,16 @@ impl MixerDaemon {
             last_device_error: String::new(),
             last_reporting_assert: Instant::now(),
             profiles: ProfileWatcher::new(),
+            #[cfg(target_os = "linux")]
             upmixed_streams: Vec::new(),
+            #[cfg(target_os = "linux")]
             seen_streams: Vec::new(),
             last_stream_scan: Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(Instant::now),
             last_setup_scan: Instant::now(),
             state_meta,
+            #[cfg(target_os = "linux")]
             warned_missing_rnnoise: false,
         }
     }
@@ -1575,6 +1407,7 @@ impl MixerDaemon {
         })
     }
 
+    #[cfg(target_os = "linux")]
     fn desired_graph(&self, state: &MixerState) -> Result<GraphSpec, String> {
         let fallback = self.desired_target(state)?;
         let mut resolved = state.clone();
@@ -1596,77 +1429,15 @@ impl MixerDaemon {
         Ok(spec)
     }
 
-    fn graph_fingerprint(spec: &GraphSpec) -> String {
-        let mut key = String::new();
-        for (i, channel) in CHANNELS.iter().enumerate() {
-            key.push_str(channel);
-            key.push('=');
-            key.push_str(&spec.targets[i]);
-            key.push('|');
-            key.push_str(&spec.fx[i].preset);
-            key.push(':');
-            key.push_str(&format!(
-                "{:.2}/{:.2}/{:.2}",
-                spec.fx[i].bass, spec.fx[i].voice, spec.fx[i].treble
-            ));
-            for filter in &spec.fx[i].filters {
-                key.push_str(&format!(
-                    ";{}:{:.2}:{:.3}:{:.2}:{}",
-                    filter.enabled as u8,
-                    filter.freq,
-                    filter.q,
-                    filter.gain,
-                    filter.kind.label()
-                ));
-            }
-            key.push_str(if spec.fx[i].spatial { "spatial" } else { "flat" });
-            key.push_str(&format!(
-                ":{:.2}:{:.2}",
-                spec.fx[i].spatial_distance, spec.fx[i].spatial_immersion
-            ));
-            for azimuth in spec.fx[i].spatial_azimuth {
-                key.push_str(&format!(":{azimuth:.1}"));
-            }
-            key.push('\n');
-        }
-        if let Some(sofa) = &spec.sofa_path {
-            key.push_str("sofa=");
-            key.push_str(sofa);
-            key.push('\n');
-        }
-        if let Some(mic) = &spec.mic_source {
-            key.push_str("mic=");
-            key.push_str(mic);
-            key.push_str(if spec.mic_suppression {
-                "|suppress=1:"
-            } else {
-                "|suppress=0:"
-            });
-            key.push_str(if spec.mic_suppression && rnnoise_ladspa_available() {
-                "rnnoise"
-            } else {
-                "eq"
-            });
-            key.push_str(&format!(
-                "|{:.2}/{:.2}/{:.2}|",
-                spec.mic_fx.bass, spec.mic_fx.voice, spec.mic_fx.treble
-            ));
-            key.push_str(&spec.mic_fx.preset);
-            for filter in &spec.mic_fx.filters {
-                key.push_str(&format!(
-                    ";{}:{:.2}:{:.3}:{:.2}:{}",
-                    filter.enabled as u8,
-                    filter.freq,
-                    filter.q,
-                    filter.gain,
-                    filter.kind.label()
-                ));
-            }
-            key.push('\n');
-        }
-        key
+    /// Identity of the audio setup `state` asks for; a change rebuilds it.
+    fn desired_key(&self, state: &MixerState) -> Result<String, String> {
+        #[cfg(target_os = "linux")]
+        return render_graph(&self.desired_graph(state)?);
+        #[cfg(not(target_os = "linux"))]
+        return self.desired_target(state);
     }
 
+    #[cfg(target_os = "linux")]
     fn start_graph(&mut self) -> Result<(), String> {
         require_commands()?;
         let spec = self.desired_graph(&self.state)?;
@@ -1690,7 +1461,8 @@ impl MixerDaemon {
             );
         }
         let target = spec.targets[0].clone();
-        write_pipewire_config(&spec, &self.conf_path)?;
+        let config = render_graph(&spec)?;
+        write_atomic(&self.conf_path, config.as_bytes())?;
         self.want_mic = spec.mic_source.is_some();
         self.mic_source = spec.mic_source.clone();
         let mut command = Command::new("pipewire");
@@ -1698,7 +1470,6 @@ impl MixerDaemon {
             .args(["-c", &self.conf_path.to_string_lossy()])
             .stdin(Stdio::null())
             .stdout(Stdio::null());
-        #[cfg(target_os = "linux")]
         unsafe {
             use std::os::unix::process::CommandExt;
             command.pre_exec(|| {
@@ -1721,7 +1492,7 @@ impl MixerDaemon {
             self.graph_key = None;
             return Err(e);
         }
-        self.graph_key = Some(Self::graph_fingerprint(&spec));
+        self.graph_key = Some(config);
         self.target = Some(target.clone());
         let current_default = get_default_sink();
         let ours = current_default
@@ -1753,6 +1524,7 @@ impl MixerDaemon {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     fn wait_for_nodes(&mut self) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(6);
         let mut wanted: Vec<String> = CHANNELS.iter().map(|c| out_name(c)).collect();
@@ -1801,8 +1573,8 @@ impl MixerDaemon {
         Err("PipeWire mixer nodes did not appear; see pipewire output above".into())
     }
 
+    #[cfg(target_os = "linux")]
     fn terminate_child(&self, child: &mut Child) {
-        #[cfg(unix)]
         {
             unsafe {
                 libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
@@ -1819,6 +1591,7 @@ impl MixerDaemon {
         let _ = child.wait();
     }
 
+    #[cfg(target_os = "linux")]
     fn stop_graph(&mut self, restore_default: bool) {
         self.graph_key = None;
         if self.child.is_none() {
@@ -1845,6 +1618,7 @@ impl MixerDaemon {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn restart_graph(&mut self) -> Result<(), String> {
         let owned_default = get_default_sink()
             .filter(|name| SINK_NAMES.iter().any(|(_, sink)| sink == name));
@@ -1862,6 +1636,7 @@ impl MixerDaemon {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     fn refresh_ids(&mut self) {
         let refs: Vec<String> = CHANNELS.iter().map(|c| out_name(c)).collect();
         let ref_slices: Vec<&str> = refs.iter().map(|s| s.as_str()).collect();
@@ -1871,6 +1646,7 @@ impl MixerDaemon {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn apply_channels(&mut self, channels: &[&str]) {
         if self.child.is_none() {
             return;
@@ -1906,6 +1682,7 @@ impl MixerDaemon {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn scan_streams(&mut self) {
         if self.child.is_none() || self.last_stream_scan.elapsed() < STREAM_SCAN {
             return;
@@ -2228,8 +2005,7 @@ impl MixerDaemon {
             return;
         }
         self.last_setup_scan = Instant::now();
-        if let Ok(spec) = self.desired_graph(&self.state.clone()) {
-            let key = Self::graph_fingerprint(&spec);
+        if let Ok(key) = self.desired_key(&self.state) {
             if self.graph_key.as_deref() != Some(key.as_str()) {
                 self.log("rebuilding mixer graph for hardware or plugin change");
                 if let Err(e) = self.restart_graph() {
@@ -2306,9 +2082,8 @@ impl MixerDaemon {
             }
             return;
         }
-        match self.desired_graph(&self.state.clone()) {
-            Ok(spec) => {
-                let key = Self::graph_fingerprint(&spec);
+        match self.desired_key(&self.state) {
+            Ok(key) => {
                 if self.graph_key.as_deref() != Some(key.as_str()) {
                     self.log("rebuilding mixer graph for routing or audio profile change");
                     if let Err(e) = self.restart_graph() {
@@ -2322,6 +2097,7 @@ impl MixerDaemon {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn check_child(&mut self) -> Result<(), String> {
         if let Some(child) = self.child.as_mut() {
             if let Ok(Some(status)) = child.try_wait() {
@@ -2334,96 +2110,128 @@ impl MixerDaemon {
         Ok(())
     }
 
-    pub fn run(mut self) -> Result<(), String> {
-        #[cfg(not(unix))]
-        {
-            let _ = &mut self;
-            return Err("`coldsteel mix run` requires Linux and PipeWire".into());
+    /// Run in the foreground until Ctrl+C or a termination signal.
+    pub fn run(self) -> Result<(), String> {
+        self.run_until(crate::stop::on_terminate())
+    }
+
+    pub fn run_until(mut self, stop: &AtomicBool) -> Result<(), String> {
+        use std::io::Write;
+
+        let mut lock_file = open_daemon_lock()?;
+        if lock_file.try_lock().is_err() {
+            return Err("another ColdSteel mixer daemon is already running".into());
         }
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::io::AsRawFd;
-            use std::sync::atomic::{AtomicBool, Ordering};
+        let _ = lock_file.set_len(0);
+        let _ = writeln!(lock_file, "{}", std::process::id());
 
-            static STOP: AtomicBool = AtomicBool::new(false);
-            extern "C" fn handle_stop(_sig: libc::c_int) {
-                STOP.store(true, Ordering::Relaxed);
-            }
+        let result = self.run_loop(stop);
 
-            let lock_path = config_dir().join("mixer.lock");
-            if let Some(parent) = lock_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-            }
-            let mut lock_file = fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-                .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
-            if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                return Err("another ColdSteel mixer daemon is already running".into());
-            }
-            let _ = lock_file.set_len(0);
-            let _ = writeln!(lock_file, "{}", std::process::id());
+        if stop.load(Ordering::Relaxed) {
+            self.log("stopping");
+        }
+        for line in self.profiles.finish(&self.state_path) {
+            self.log(line);
+        }
+        if let Some(device) = self.device.take() {
+            let _ = device.set_chatmix_reporting(false);
+            let _ = device.set_sonar_icon(false);
+        }
+        self.stop_graph(true);
+        result
+    }
 
-            STOP.store(false, Ordering::Relaxed);
-            let handler = handle_stop as *const () as libc::sighandler_t;
-            let old_term = unsafe { libc::signal(libc::SIGTERM, handler) };
-            let old_int = unsafe { libc::signal(libc::SIGINT, handler) };
-            let old_hup = unsafe { libc::signal(libc::SIGHUP, handler) };
+    fn run_loop(&mut self, stop: &AtomicBool) -> Result<(), String> {
+        // Never publish an "offline" cache before the graph is even up;
+        // drop any stale snapshot from a previous daemon instead.
+        remove_device_cache(&self.cache_path);
+        self.start_graph()?;
+        self.apply_channels(&CHANNELS);
+        self.log(format!(
+            "mixer running: {}; channels {}; dial {}; profile watch on",
+            self.target.as_deref().unwrap_or("?"),
+            CHANNELS
+                .iter()
+                .map(|c| format!("{c}={}%", self.state.channels.get(c).unwrap_or_default()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            dial_mode_name(self.state.dial_mode)
+        ));
+        while !stop.load(Ordering::Relaxed) {
+            self.poll_device();
+            self.poll_profiles();
+            self.poll_state_file();
+            self.flush_dial();
+            self.scan_streams();
+            #[cfg(target_os = "linux")]
+            self.check_child()?;
+            thread::sleep(TICK);
+        }
+        Ok(())
+    }
+}
 
-            let result = (|| -> Result<(), String> {
-                // Never publish an "offline" cache before the graph is even up;
-                // drop any stale snapshot from a previous daemon instead.
-                remove_device_cache(&self.cache_path);
-                self.start_graph()?;
-                self.apply_channels(&CHANNELS);
-                self.log(format!(
-                    "mixer running: {}; channels {}; dial {}; profile watch on",
-                    self.target.as_deref().unwrap_or("?"),
-                    CHANNELS
-                        .iter()
-                        .map(|c| format!(
-                            "{c}={}%",
-                            self.state.channels.get(c).unwrap_or_default()
-                        ))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    dial_mode_name(self.state.dial_mode)
-                ));
-                while !STOP.load(Ordering::Relaxed) {
-                    self.poll_device();
-                    self.poll_profiles();
-                    self.poll_state_file();
-                    self.flush_dial();
-                    self.scan_streams();
-                    self.check_child()?;
-                    thread::sleep(TICK);
-                }
-                Ok(())
-            })();
+/// Without virtual sinks the "graph" is a set of per-app volumes.
+#[cfg(not(target_os = "linux"))]
+impl MixerDaemon {
+    /// A missing device or engine is not fatal: the dial, setups and output
+    /// volume still work, and `setup_scan_if_due` retries when devices change.
+    fn start_graph(&mut self) -> Result<(), String> {
+        let target = match self.desired_target(&self.state) {
+            Ok(target) => target,
+            Err(e) => {
+                self.log(e);
+                return Ok(());
+            }
+        };
+        self.graph_key = Some(target.clone());
+        match crate::native::AppMixer::start(&target) {
+            Ok(engine) => self.engine = Some(engine),
+            Err(e) => self.log(format!("per-app volume is unavailable: {e}")),
+        }
+        self.target = Some(target);
+        Ok(())
+    }
 
-            if STOP.load(Ordering::Relaxed) {
-                self.log("stopping");
-            }
-            for line in self.profiles.finish(&self.state_path) {
-                self.log(line);
-            }
-            if let Some(device) = self.device.take() {
-                let _ = device.set_chatmix_reporting(false);
-                let _ = device.set_sonar_icon(false);
-            }
-            self.stop_graph(true);
-            unsafe {
-                libc::signal(libc::SIGTERM, old_term);
-                libc::signal(libc::SIGINT, old_int);
-                libc::signal(libc::SIGHUP, old_hup);
-            }
-            result
+    fn stop_graph(&mut self, _restore_default: bool) {
+        self.graph_key = None;
+        self.engine = None;
+    }
+
+    fn restart_graph(&mut self) -> Result<(), String> {
+        self.stop_graph(false);
+        self.start_graph()?;
+        self.apply_channels(&CHANNELS);
+        Ok(())
+    }
+
+    fn apply_channels(&mut self, _channels: &[&str]) {
+        let faders = app_faders(&self.state);
+        if let Some(Err(e)) = self.engine.as_mut().map(|engine| engine.apply(&faders)) {
+            self.log(format!("could not set app volumes: {e}"));
         }
     }
+
+    /// Reapply so apps that just started playing pick up their channel.
+    fn scan_streams(&mut self) {
+        if self.last_stream_scan.elapsed() >= STREAM_SCAN {
+            self.last_stream_scan = Instant::now();
+            self.apply_channels(&CHANNELS);
+        }
+    }
+}
+
+/// Fader position (0..=100) for every routed app.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn app_faders(state: &MixerState) -> HashMap<String, u8> {
+    state
+        .app_routes
+        .iter()
+        .filter_map(|(app, channel)| {
+            let percent = state.channels.get(channel)?.clamp(0, 100) as u8;
+            Some((app.clone(), percent))
+        })
+        .collect()
 }
 
 impl Drop for MixerDaemon {
@@ -2432,6 +2240,42 @@ impl Drop for MixerDaemon {
             if cache.pid == std::process::id() {
                 remove_device_cache(&self.cache_path);
             }
+        }
+    }
+}
+
+/// Runs the daemon on a thread inside the desktop app until dropped. If a
+/// separate `mix run` already holds the lock, that one stays in charge.
+#[cfg(not(target_os = "linux"))]
+pub struct HostedMixer {
+    stop: &'static AtomicBool,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl HostedMixer {
+    pub fn spawn() -> Self {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let stop = &STOP;
+        stop.store(false, Ordering::Relaxed);
+        // Restore app volumes at logoff, shutdown or an installer's request.
+        #[cfg(windows)]
+        crate::native::on_console_close(stop);
+        let thread = thread::spawn(move || {
+            if let Err(e) = MixerDaemon::new(None, None, None).run_until(stop) {
+                eprintln!("coldsteel: {e}");
+            }
+        });
+        Self { stop, thread: Some(thread) }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for HostedMixer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }
@@ -2447,46 +2291,22 @@ pub fn run_mixer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsutil::TempDir;
+
+    #[test]
+    fn routed_apps_follow_their_channel_fader() {
+        let mut state = MixerState::default();
+        state.channels.chat = 40;
+        state.app_routes.insert("Discord.exe".into(), "chat".into());
+        state.app_routes.insert("bad".into(), "nope".into());
+        let faders = app_faders(&state);
+        assert_eq!(faders.len(), 1);
+        assert_eq!(faders["Discord.exe"], 40);
+    }
+
     use crate::config::{save_mixer_state, Channels, MixerState};
     use crate::sonar::preset_fx;
     use serde_json::json;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "coldsteel-mixer-{}-{}-{}",
-                std::process::id(),
-                name,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl std::ops::Deref for TempDir {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl AsRef<Path> for TempDir {
-        fn as_ref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn temp_dir(name: &str) -> TempDir {
         TempDir::new(name)
@@ -2950,23 +2770,23 @@ mod tests {
         let target = "alsa_output.usb-SteelSeries_Arctis_Nova_Pro_Wireless-00.analog-stereo";
         let mut base = GraphSpec::uniform(target).unwrap();
         base.mic_source = Some("alsa_input.test.mono".into());
-        let base_key = MixerDaemon::graph_fingerprint(&base);
+        let base_key = render_graph(&base).unwrap();
 
         let mut with_bass = base.clone();
         with_bass.mic_fx.bass = 2.0;
-        assert_ne!(MixerDaemon::graph_fingerprint(&with_bass), base_key);
+        assert_ne!(render_graph(&with_bass).unwrap(), base_key);
 
         let mut with_freq = base.clone();
         with_freq.mic_fx.filters[0].freq += 0.01;
-        assert_ne!(MixerDaemon::graph_fingerprint(&with_freq), base_key);
+        assert_ne!(render_graph(&with_freq).unwrap(), base_key);
 
         let mut with_q = base.clone();
         with_q.mic_fx.filters[0].q += 0.001;
-        assert_ne!(MixerDaemon::graph_fingerprint(&with_q), base_key);
+        assert_ne!(render_graph(&with_q).unwrap(), base_key);
 
         let mut with_gain = base.clone();
         with_gain.fx[0].filters[0].gain += 0.01;
-        assert_ne!(MixerDaemon::graph_fingerprint(&with_gain), base_key);
+        assert_ne!(render_graph(&with_gain).unwrap(), base_key);
     }
 
     #[test]
@@ -2991,6 +2811,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn daemon_desired_target_prefers_override_then_state() {
         let dir = temp_dir("target");
@@ -3034,6 +2855,7 @@ mod tests {
         assert_eq!((state.channels.game, state.channels.chat), (100, 35));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn flush_dial_does_not_mask_concurrent_edits() {
         let dir = temp_dir("dialmask");
@@ -3049,7 +2871,7 @@ mod tests {
         .unwrap();
         let mut daemon = MixerDaemon::new(Some(state_path.clone()), Some(conf_path), None);
         let baseline = daemon.desired_graph(&daemon.state).unwrap();
-        daemon.graph_key = Some(MixerDaemon::graph_fingerprint(&baseline));
+        daemon.graph_key = Some(render_graph(&baseline).unwrap());
         // External edit that would be hidden if flush_dial advanced last_content.
         update_mixer_state(&state_path, |state| {
             state.channels.media = 25;
@@ -3096,6 +2918,7 @@ mod tests {
         assert!(graph_fields_differ(&base, &channel_targets));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn poll_state_file_skips_unchanged_file_and_reads_changes() {
         let dir = temp_dir("pollmeta");
@@ -3117,7 +2940,7 @@ mod tests {
         .unwrap();
         let mut daemon = MixerDaemon::new(Some(state_path.clone()), Some(conf_path), None);
         let baseline = daemon.desired_graph(&daemon.state).unwrap();
-        daemon.graph_key = Some(MixerDaemon::graph_fingerprint(&baseline));
+        daemon.graph_key = Some(render_graph(&baseline).unwrap());
         daemon.state.channels.game = 55;
         daemon.poll_state_file();
         assert_eq!(daemon.state.channels.game, 55, "unchanged file must not be re-read");
@@ -3184,7 +3007,7 @@ mod tests {
         };
         write_device_cache(&path, &cache).unwrap();
         assert_eq!(read_device_cache(&path), Some(cache.clone()));
-        let tmp_leftovers: Vec<_> = fs::read_dir(&dir)
+        let tmp_leftovers: Vec<_> = fs::read_dir(&*dir)
             .unwrap()
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())

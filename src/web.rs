@@ -1,32 +1,52 @@
-//! Local web control panel (`coldsteel serve`) and its JSON API.
+//! Web control panel (in the app or through `coldsteel serve`) and its JSON API.
+//!
+//! This computer needs no login. Other devices are served only when the app
+//! allows them, only from private addresses, and only once paired.
 
+use std::collections::HashMap;
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::app::{App, AppError};
+use crate::app::{App, AppError, MixerSnapshot};
 use crate::config::CHANNELS;
 use crate::mixer;
 use crate::profiles;
 use crate::protocol::{AUTO_OFF_LABELS, NOISE_MODES};
+use crate::web_access::Access;
 
 const INDEX_HTML: &str = include_str!("webui/index.html");
+const PAIR_HTML: &str = include_str!("webui/pair.html");
 const ICON_PNG: &[u8] = include_bytes!("../assets/linux/coldsteel-128.png");
 const ICON_ICO: &[u8] = include_bytes!("../assets/windows/coldsteel.ico");
+const FADERS: [&str; 6] = ["master", "game", "chat", "media", "aux", "mic"];
+/// Unmute level when a fader has been at 0 since before the panel started.
+const UNKNOWN_LEVEL: i32 = 50;
 const MAX_BODY: usize = 1_000_000;
+/// tiny_http allocates whatever is left of a body to skip it, so a request that
+/// claims more than this is abandoned instead of answered.
+const ABSURD_BODY: usize = 16 * MAX_BODY;
+const COOKIE: &str = "coldsteel_device";
+/// The longest browsers keep a cookie; opening the panel renews it.
+const COOKIE_SECONDS: u32 = 400 * 24 * 60 * 60;
 
 pub struct WebApp {
     app: Mutex<App>,
+    /// Last level above 0 of each fader, for unmuting from any device.
+    levels: Mutex<HashMap<&'static str, i32>>,
 }
 
 impl WebApp {
     pub fn new() -> Self {
         Self {
             app: Mutex::new(App::new()),
+            levels: Mutex::default(),
         }
     }
 
@@ -34,6 +54,7 @@ impl WebApp {
     pub fn with_paths(state_path: PathBuf, profiles_dir: PathBuf) -> Self {
         Self {
             app: Mutex::new(App::with_paths(state_path, profiles_dir)),
+            levels: Mutex::default(),
         }
     }
 
@@ -41,8 +62,53 @@ impl WebApp {
         self.app.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn remember_levels(&self, mixer: &MixerSnapshot) {
+        let mut levels = self.levels.lock().unwrap_or_else(|e| e.into_inner());
+        for name in FADERS {
+            if let Some(level) = fader_level(mixer, name).filter(|level| *level > 0) {
+                levels.insert(name, level);
+            }
+        }
+    }
+
+    /// Set a mixer channel, the output ("master") or the microphone ("mic").
+    fn set_fader(&self, name: &str, percent: i32) -> Result<(), WebError> {
+        let app = self.lock_app();
+        if name != "master" && name != "mic" {
+            app.set_channel_volume(name, percent)?;
+            return Ok(());
+        }
+        // Look up only the device needed: this runs many times during a drag.
+        if name == "master" {
+            let sink = app
+                .output_sink()
+                .ok_or_else(|| WebError::BadRequest("no audio output was found".into()))?;
+            app.set_sink_volume(&sink, percent as u8)?;
+        } else {
+            let source = mixer::mixer_mic_source()
+                .ok_or_else(|| WebError::BadRequest("no microphone was found".into()))?;
+            app.set_source_volume(&source, percent as u8)?;
+        }
+        Ok(())
+    }
+
+    /// Muting sets a fader to 0, as in the app; unmuting restores its last level.
+    fn set_mute(&self, name: &str, mute: bool) -> Result<(), WebError> {
+        let mixer = self.lock_app().mixer_snapshot();
+        self.remember_levels(&mixer);
+        if mute {
+            return self.set_fader(name, 0);
+        }
+        if fader_level(&mixer, name).is_some_and(|level| level > 0) {
+            return Ok(());
+        }
+        let level = self.levels.lock().unwrap_or_else(|e| e.into_inner()).get(name).copied();
+        self.set_fader(name, level.unwrap_or(UNKNOWN_LEVEL))
+    }
+
     pub fn state(&self) -> Value {
         let snap = self.lock_app().snapshot();
+        self.remember_levels(&snap.mixer);
         let device = match snap.device.status {
             Some(status) => json!({
                 "connected": true,
@@ -70,6 +136,7 @@ impl WebApp {
             "sinks_running": {},
             "effective_target": null,
             "output_volume": null,
+            "mic_volume": null,
             "default_sink": null,
         });
         if let Some(info) = snap.mixer.info {
@@ -77,6 +144,7 @@ impl WebApp {
             mix["sinks_running"] = json!(info.sinks);
             mix["effective_target"] = json!(info.target);
             mix["output_volume"] = json!(info.target_volume);
+            mix["mic_volume"] = json!(info.mic_source.and(info.mic_volume));
             mix["default_sink"] = json!(info.default_sink);
         }
         let profile_list: Vec<Value> = snap
@@ -86,6 +154,7 @@ impl WebApp {
             .collect();
         json!({
             "version": env!("CARGO_PKG_VERSION"),
+            "pipewire": cfg!(target_os = "linux"),
             "device": device,
             "mixer": mix,
             "channels": CHANNELS,
@@ -413,8 +482,20 @@ fn apply_mixer(app: &WebApp, data: &Value) -> Result<(), WebError> {
             .as_str()
             .ok_or_else(|| WebError::BadRequest("channel must be a string".into()))?;
         let percent = int_field(obj, "percent", 0, 100).map_err(WebError::BadRequest)? as i32;
-        app.lock_app().set_channel_volume(channel, percent)?;
+        app.set_fader(channel, percent)?;
+        // A drag down to 0 passes 1% on the way, so unmute to where it began.
+        if percent == 0 && obj.contains_key("from") {
+            let from = int_field(obj, "from", 0, 100).map_err(WebError::BadRequest)? as i32;
+            if let Some(name) = FADERS.into_iter().find(|name| *name == channel && from > 0) {
+                app.levels.lock().unwrap_or_else(|e| e.into_inner()).insert(name, from);
+            }
+        }
         return Ok(());
+    }
+    if obj.contains_key("mute") {
+        let name = obj.get("channel").and_then(Value::as_str).unwrap_or_default();
+        let mute = bool_field(obj, "mute").map_err(WebError::BadRequest)?;
+        return app.set_mute(name, mute);
     }
     if obj.contains_key("balance") {
         let balance =
@@ -532,6 +613,17 @@ fn header_value<'a>(request: &'a Request, name: &'static str) -> Option<&'a str>
 }
 
 fn send_response(request: Request, status: u16, content_type: &str, body: Vec<u8>) {
+    send_with_token(request, status, content_type, body, None);
+}
+
+/// Send a response, giving the device its token when there is one.
+fn send_with_token(
+    request: Request,
+    status: u16,
+    content_type: &str,
+    body: Vec<u8>,
+    token: Option<&str>,
+) {
     let mut response = Response::from_data(body).with_status_code(status);
     if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes()) {
         response = response.with_header(h);
@@ -550,6 +642,14 @@ fn send_response(request: Request, status: u16, content_type: &str, body: Vec<u8
         &b"frame-ancestors 'none'"[..],
     ) {
         response = response.with_header(h);
+    }
+    if let Some(token) = token {
+        let cookie = format!(
+            "{COOKIE}={token}; Path=/; Max-Age={COOKIE_SECONDS}; HttpOnly; SameSite=Lax"
+        );
+        if let Ok(h) = Header::from_bytes(&b"Set-Cookie"[..], cookie.as_bytes()) {
+            response = response.with_header(h);
+        }
     }
     let _ = request.respond(response);
 }
@@ -608,38 +708,134 @@ fn origin_allowed(origin: &str, host: &str) -> bool {
     !origin_host.is_empty() && origin_host == host
 }
 
-fn allowed_host(host_header: &str, port: u16) -> bool {
+fn fader_level(mixer: &MixerSnapshot, name: &str) -> Option<i32> {
+    let info = mixer.info.as_ref();
+    match name {
+        "master" => info?.target_volume.map(i32::from),
+        "mic" => info?.mic_volume.map(i32::from),
+        _ => mixer.state.channels.get(name),
+    }
+}
+
+/// Name and port of a `Host` header; the port is 80 when left out.
+fn split_host(host_header: &str) -> Option<(&str, u16)> {
     let host = host_header.trim();
     let (name, port_part): (&str, Option<&str>) = if let Some(rest) = host.strip_prefix('[') {
         match rest.split_once(']') {
             Some((name, tail)) => match tail.strip_prefix(':') {
                 Some(p) => (name, Some(p)),
                 None if tail.is_empty() => (name, None),
-                None => return false,
+                None => return None,
             },
-            None => return false,
+            None => return None,
         }
     } else if let Some((name, p)) = host.rsplit_once(':') {
         if name.contains(':') {
-            return false;
+            return None;
         }
         (name, Some(p))
     } else {
         (host, None)
     };
-    if !matches!(name, "127.0.0.1" | "localhost" | "::1") {
-        return false;
-    }
     match port_part {
-        Some(p) => p.parse::<u16>().ok() == Some(port),
-        None => port == 80,
+        Some(p) => Some((name, p.parse().ok()?)),
+        None => Some((name, 80)),
     }
 }
 
-fn handle_request(app: &WebApp, mut request: Request, port: u16) {
-    let host_ok = header_value(&request, "Host")
-        .map(|h| allowed_host(h, port))
-        .unwrap_or(false);
+fn allowed_host(host_header: &str, port: u16) -> bool {
+    split_host(host_header).is_some_and(|(name, p)| {
+        p == port && matches!(name, "127.0.0.1" | "localhost" | "::1")
+    })
+}
+
+/// Hosts another device may use: an address or a `.local` name. No outside site
+/// can claim either, so a page cannot point its own domain at this computer.
+fn allowed_lan_host(host_header: &str, port: u16) -> bool {
+    split_host(host_header).is_some_and(|(name, p)| {
+        p == port
+            && (name.parse::<Ipv4Addr>().is_ok() || name.to_ascii_lowercase().ends_with(".local"))
+    })
+}
+
+fn is_private(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(ip) if ip.is_private() || ip.is_link_local())
+}
+
+fn device_token(request: &Request) -> Option<&str> {
+    header_value(request, "Cookie")?
+        .split(';')
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, _)| *name == COOKIE)
+        .map(|(_, token)| token)
+}
+
+/// Decide whether a request from another device may go on to the panel. A
+/// request that may not is answered here, and its body is never waited for
+/// beyond the 1 KiB that tiny_http has already read.
+fn admit_device(
+    access: Option<&Access>,
+    peer: IpAddr,
+    mut request: Request,
+    port: u16,
+) -> Option<Request> {
+    let host_ok = header_value(&request, "Host").is_some_and(|h| allowed_lan_host(h, port));
+    let access = match access {
+        Some(access) if host_ok && is_private(peer) => access,
+        _ => {
+            send_json(request, 403, &json!({"error": "not available from this address"}));
+            return None;
+        }
+    };
+    if device_token(&request).is_some_and(|token| access.allows(token)) {
+        return Some(request);
+    }
+    let path = request.url().split('?').next().unwrap_or("/").to_string();
+    match (request.method(), path.as_str()) {
+        (Method::Get, "/" | "/index.html") => {
+            send_response(request, 200, "text/html; charset=utf-8", PAIR_HTML.into());
+        }
+        (Method::Get, "/favicon.ico" | "/icon.png") => return Some(request),
+        (Method::Post, "/api/pair") if request.body_length().is_some_and(|n| n <= 1024) => {
+            let result = read_json(&mut request).and_then(|data| {
+                let field = |key: &str| data[key].as_str().unwrap_or_default();
+                access
+                    .pair(field("code"), field("name"))
+                    .map_err(WebError::Forbidden)
+            });
+            match result {
+                Ok(token) => send_with_token(
+                    request,
+                    200,
+                    "application/json; charset=utf-8",
+                    b"{}".to_vec(),
+                    Some(&token),
+                ),
+                Err(e) => send_json(request, e.status(), &json!({"error": e.message()})),
+            }
+        }
+        _ => send_json(request, 401, &json!({"error": "this device is not paired"})),
+    }
+    None
+}
+
+fn handle_request(app: &WebApp, access: Option<&Access>, mut request: Request, port: u16) {
+    if request.body_length().is_some_and(|n| n > ABSURD_BODY) {
+        std::mem::forget(request);
+        return;
+    }
+    let Some(peer) = request.remote_addr().map(|addr| addr.ip()) else {
+        return;
+    };
+    let local = peer.is_loopback();
+    if !local {
+        match admit_device(access, peer, request, port) {
+            Some(admitted) => request = admitted,
+            None => return,
+        }
+    }
+    let host_ok =
+        !local || header_value(&request, "Host").is_some_and(|h| allowed_host(h, port));
     if !host_ok {
         send_json(
             request,
@@ -659,11 +855,17 @@ fn handle_request(app: &WebApp, mut request: Request, port: u16) {
     if method == Method::Get {
         match path.as_str() {
             "/" | "/index.html" => {
-                send_response(
+                let token = device_token(&request).map(String::from);
+                let token = token.filter(|_| !local);
+                if let (Some(access), Some(token)) = (access, &token) {
+                    access.mark_seen(token);
+                }
+                send_with_token(
                     request,
                     200,
                     "text/html; charset=utf-8",
-                    INDEX_HTML.as_bytes().to_vec(),
+                    INDEX_HTML.into(),
+                    token.as_deref(),
                 );
             }
             "/api/state" => send_json(request, 200, &app.state()),
@@ -696,8 +898,24 @@ fn handle_request(app: &WebApp, mut request: Request, port: u16) {
         }
     };
     match result {
+        // Collecting the state is slow, and a fader being dragged does not need it.
+        Ok(()) if data["live"] == true => send_json(request, 200, &json!({})),
         Ok(()) => send_json(request, 200, &app.state()),
         Err(e) => send_json(request, e.status(), &json!({"error": e.message()})),
+    }
+}
+
+/// Serve requests until `server` is unblocked.
+fn run(server: &Server, port: u16, access: Option<Arc<Access>>) {
+    let app = Arc::new(WebApp::new());
+    for request in server.incoming_requests() {
+        if request.remote_addr().is_some_and(|addr| addr.ip().is_loopback()) {
+            handle_request(&app, None, request, port);
+        } else {
+            // A slow or stalled device must not hold up anyone else.
+            let (app, access) = (Arc::clone(&app), access.clone());
+            std::thread::spawn(move || handle_request(&app, access.as_deref(), request, port));
+        }
     }
 }
 
@@ -714,101 +932,86 @@ pub fn serve(host: &str, port: u16, open_browser: bool) -> Result<(), String> {
     };
     println!("ColdSteel control panel: {url}");
     if open_browser {
-        let _ = open_in_browser(&url);
+        let _ = crate::replay::open_path(url.as_ref());
     }
-    let app = WebApp::new();
-    for request in server.incoming_requests() {
-        handle_request(&app, request, port);
-    }
+    run(&server, port, None);
     Ok(())
 }
 
-fn open_in_browser(url: &str) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut child = Command::new("xdg-open")
-            .arg(url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("xdg-open: {e}"))?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
+/// The panel hosted by the desktop app; dropping it stops the server.
+pub struct WebPanel {
+    server: Option<Arc<Server>>,
+    port: u16,
+    join: Option<JoinHandle<()>>,
+}
+
+impl WebPanel {
+    /// Serve this computer, and paired devices on the network if `access` is given.
+    pub fn spawn(port: u16, access: Option<Arc<Access>>) -> Result<Self, String> {
+        let address = match access {
+            Some(_) => Ipv4Addr::UNSPECIFIED,
+            None => Ipv4Addr::LOCALHOST,
+        };
+        // A server that was just dropped lets go of its port a moment later.
+        let mut bound = Server::http((address, port));
+        for _ in 0..10 {
+            if bound.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            bound = Server::http((address, port));
+        }
+        let server =
+            bound.map_err(|e| format!("web panel could not use port {port}: {e}"))?;
+        let server = Arc::new(server);
+        let thread_server = Arc::clone(&server);
+        let join = std::thread::Builder::new()
+            .name("web-panel".into())
+            .spawn(move || run(&thread_server, port, access))
+            .map_err(|e| format!("spawn web panel thread: {e}"))?;
+        Ok(Self {
+            server: Some(server),
+            port,
+            join: Some(join),
+        })
     }
-    #[cfg(windows)]
-    {
-        let mut child = Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("start browser: {e}"))?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
+
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/", self.port)
     }
-    #[cfg(target_os = "macos")]
-    {
-        let mut child = Command::new("open")
-            .arg(url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("open: {e}"))?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
-    {
-        let _ = url;
-        Err("no browser launcher on this platform".into())
+}
+
+/// This computer's address on the local network, if it has a private one.
+pub fn lan_address() -> Option<IpAddr> {
+    // Connecting a UDP socket sends nothing; it only picks the outgoing address.
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    is_private(ip).then_some(ip)
+}
+
+impl Drop for WebPanel {
+    fn drop(&mut self) {
+        if let Some(server) = &self.server {
+            server.unblock();
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+        self.server = None;
+        // tiny_http stops listening at the next connection and makes one itself,
+        // but Windows cannot connect to 0.0.0.0, so make sure one arrives.
+        let _ = TcpStream::connect_timeout(
+            &SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)),
+            Duration::from_millis(500),
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::path::PathBuf;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "coldsteel-web-{}-{}-{}",
-                std::process::id(),
-                name,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl std::ops::Deref for TempDir {
-        type Target = std::path::Path;
-        fn deref(&self) -> &Self::Target {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::fsutil::TempDir;
 
     fn temp_dir(name: &str) -> TempDir {
         TempDir::new(name)
@@ -1107,11 +1310,148 @@ mod tests {
     }
 
     #[test]
+    fn hosted_panel_serves_and_frees_its_port_when_dropped() {
+        use std::io::{Read, Write};
+
+        let free = Server::http(("127.0.0.1", 0)).unwrap();
+        let port = free.server_addr().to_ip().unwrap().port();
+        assert!(WebPanel::spawn(port, None).is_err(), "port is taken");
+        drop(free);
+        let panel = WebPanel::spawn(port, None).unwrap();
+        assert_eq!(panel.url(), format!("http://127.0.0.1:{port}/"));
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(stream, "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut page = String::new();
+        stream.read_to_string(&mut page).unwrap();
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        drop(panel);
+        let restarted = WebPanel::spawn(port, None).unwrap();
+        drop(restarted);
+        let gone = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            TcpStream::connect(("127.0.0.1", port)).is_err()
+        });
+        assert!(gone, "the listener is still running");
+    }
+
+    #[test]
+    fn unmuting_restores_the_last_level() {
+        let dir = temp_dir("mute");
+        let app = WebApp::with_paths(dir.join("mixer.json"), dir.join("profiles"));
+        let level = || app.lock_app().mixer_snapshot().state.channels.get("game");
+        let post = |body: Value| apply_mixer(&app, &body);
+        post(json!({"channel": "game", "percent": 35})).unwrap();
+        post(json!({"channel": "game", "mute": true})).unwrap();
+        // A second device muting again must not lose the level.
+        post(json!({"channel": "game", "mute": true})).unwrap();
+        assert_eq!(level(), Some(0));
+        post(json!({"channel": "game", "mute": false})).unwrap();
+        assert_eq!(level(), Some(35));
+        post(json!({"channel": "game", "mute": false})).unwrap();
+        assert_eq!(level(), Some(35));
+        assert!(post(json!({"channel": "nope", "mute": true})).is_err());
+        assert!(post(json!({"channel": "game", "mute": 1})).is_err());
+
+        // Dragged to 0 in small steps, with another device reading the state.
+        for percent in [35, 12, 1] {
+            post(json!({"channel": "game", "percent": percent, "live": true})).unwrap();
+            app.state();
+        }
+        post(json!({"channel": "game", "percent": 0, "from": 35})).unwrap();
+        app.state();
+        post(json!({"channel": "game", "mute": false})).unwrap();
+        assert_eq!(level(), Some(35));
+
+        // Muted before the panel started: come back at a moderate level.
+        post(json!({"channel": "game", "percent": 0})).unwrap();
+        let app = WebApp::with_paths(dir.join("mixer.json"), dir.join("profiles"));
+        apply_mixer(&app, &json!({"channel": "game", "mute": false})).unwrap();
+        assert_eq!(app.lock_app().mixer_snapshot().state.channels.get("game"), Some(50));
+    }
+
+    /// Send one request as if from `peer` and return the raw response.
+    fn respond_to(access: Option<&Access>, peer: &str, raw: &str) -> String {
+        use std::io::Write;
+        let dir = temp_dir("peer");
+        let app = WebApp::with_paths(dir.join("mixer.json"), dir.join("profiles"));
+        let server = Server::http(("127.0.0.1", 0)).unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.write_all(raw.replace("PORT", &port.to_string()).as_bytes()).unwrap();
+        let request = server.recv().unwrap();
+        // Tests only have loopback, so go through the network check directly.
+        if let Some(request) = admit_device(access, peer.parse().unwrap(), request, port) {
+            handle_request(&app, None, request, port);
+        }
+        let mut response = Vec::new();
+        let _ = stream.read_to_end(&mut response);
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    #[test]
+    fn network_devices_must_pair_first() {
+        let dir = temp_dir("lan");
+        let access = Access::open(dir.join("web-devices.json")).unwrap();
+        let get = |access, peer: &str, path: &str, host: &str, cookie: &str| {
+            respond_to(access, peer, &format!(
+                "GET {path} HTTP/1.1\r\nHost: {host}:PORT\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+            ))
+        };
+        let pair = |code: &str, origin: &str| {
+            let body = json!({"code": code, "name": "Phone"}).to_string();
+            respond_to(Some(&access), "192.168.1.5", &format!(
+                "POST /api/pair HTTP/1.1\r\nHost: 192.168.1.2:PORT\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ))
+        };
+        let (phone, host) = ("192.168.1.5", "192.168.1.2");
+        assert!(get(None, phone, "/", host, "").starts_with("HTTP/1.1 403"));
+        assert!(get(Some(&access), "8.8.8.8", "/", host, "").starts_with("HTTP/1.1 403"));
+        assert!(get(Some(&access), phone, "/", "evil.example", "").starts_with("HTTP/1.1 403"));
+        assert!(get(Some(&access), phone, "/", host, "").contains("Pair this device"));
+        assert!(get(Some(&access), phone, "/api/state", host, "").starts_with("HTTP/1.1 401"));
+        assert!(get(Some(&access), phone, "/api/state", host, "coldsteel_device=nope")
+            .starts_with("HTTP/1.1 401"));
+        let post = respond_to(Some(&access), phone,
+            "POST /api/mixer HTTP/1.1\r\nHost: 192.168.1.2:PORT\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        assert!(post.starts_with("HTTP/1.1 401"), "{post}");
+
+        assert!(pair("000000", "http://192.168.1.2:PORT").starts_with("HTTP/1.1 403"));
+        access.start_pairing().unwrap();
+        let code = access.pairing().unwrap().0;
+        assert!(pair(&code, "http://evil.example").starts_with("HTTP/1.1 403"));
+        let paired = pair(&code, "http://192.168.1.2:PORT");
+        assert!(paired.starts_with("HTTP/1.1 200"), "{paired}");
+        assert!(paired.contains("HttpOnly; SameSite=Lax"), "{paired}");
+        let start = paired.find("coldsteel_device=").unwrap();
+        let cookie = paired[start..].split(';').next().unwrap().to_string();
+
+        let admitted = |cookie: &str| {
+            let token = cookie.split_once('=').unwrap().1;
+            access.allows(token)
+        };
+        assert!(admitted(&cookie));
+        access.remove(None).unwrap();
+        assert!(!admitted(&cookie));
+        assert!(get(Some(&access), phone, "/api/state", host, &cookie).starts_with("HTTP/1.1 401"));
+    }
+
+    #[test]
+    fn network_hosts_and_addresses_are_limited() {
+        assert!(allowed_lan_host("192.168.1.2:8787", 8787));
+        assert!(allowed_lan_host("Desktop.local:8787", 8787));
+        assert!(!allowed_lan_host("192.168.1.2:1", 8787));
+        assert!(!allowed_lan_host("evil.example:8787", 8787));
+        assert!(!allowed_lan_host("evil.local.example:8787", 8787));
+        for (ip, ok) in [("10.0.0.4", true), ("172.16.0.9", true), ("8.8.8.8", false), ("::1", false)] {
+            assert_eq!(is_private(ip.parse().unwrap()), ok, "{ip}");
+        }
+    }
+
+    #[test]
     fn http_handler_rejects_bad_host_method_origin_and_oversized_body() {
         use std::io::{Read, Write};
-        use std::net::TcpStream;
-        use std::sync::Arc;
-        use std::time::Duration;
 
         let dir = temp_dir("http");
         let app = Arc::new(WebApp::with_paths(
@@ -1124,7 +1464,7 @@ mod tests {
         let join = std::thread::spawn(move || {
             for _ in 0..4 {
                 match server.recv_timeout(Duration::from_secs(3)) {
-                    Ok(Some(request)) => handle_request(server_app.as_ref(), request, port),
+                    Ok(Some(request)) => handle_request(server_app.as_ref(), None, request, port),
                     _ => break,
                 }
             }

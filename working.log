@@ -1,0 +1,79 @@
+ColdSteel working log. Append only; newest entry last.
+
+2026-12-24  Windows and macOS port, phase 1
+- Branch claude/zealous-bohr-7k9jtg. Audit: docs/simplification-audit.md.
+- Design: src/native/{linux,windows,macos}.rs export the same functions. The
+  MixerDaemon loop is shared; only the "graph" differs (PipeWire vs AppMixer).
+- Windows/macOS cannot create virtual outputs without a signed driver, so apps
+  are assigned to channels and get per-app volume. No EQ or spatial there.
+- The GUI hosts the mixer on Windows/macOS; mixer.lock still allows only one.
+- Lesson: parallel cargo runs for different targets need separate target dirs
+  or they block on one lock.
+- Lesson: `cargo check` works from Linux for x86_64-pc-windows-gnu and
+  aarch64-apple-darwin. Linking and running only happen in CI.
+- Lesson: agent worktrees live in .claude/worktrees; never `git add -A` without
+  excluding them (committed once as gitlinks, removed in the next commit).
+- Lesson: headless GUI screenshots need xvfb, libxkbcommon-x11-0 and
+  mesa-vulkan-drivers.
+- Windows: stop the hosted mixer before the process ends (logoff, installer) or
+  Windows remembers the lowered app volumes. Hidden window ColdSteelSessionEnd.
+- macOS: per-app taps need 14.4 and the system audio permission; taps listen
+  first and only mute an app after its sound has arrived.
+- Not yet run on real audio hardware: Windows set-volume/sessions, macOS taps.
+
+2026-12-24  Settings-loss fix and safe cleanups
+- All settings writes go through fsutil::write_atomic. Never delete the target
+  to make a rename work; on Windows retry briefly, then fail with the old file.
+- Before changing and saving a file, use fsutil::read_for_update: only a missing
+  file counts as empty. Corrupt files are backed up as *.json.corrupt.bak.
+- The PipeWire graph restarts when its rendered config changes, so renaming a
+  preset or editing a disabled filter no longer restarts audio.
+- gui.rs refactor was checked by comparing screenshots of all 13 pages.
+- Kept on purpose: transport.rs Windows FFI (no headset to test with), App
+  setters (web panel error codes), the four painted sliders.
+
+2026-12-24  Web panel as an option, touch controls
+- Settings > Desktop > Web panel (off by default, port 8787) hosts it in the
+  app; `coldsteel serve` still works. Loopback only: it has no login.
+- tiny_http frees its port shortly after the server is dropped, so a restart on
+  the same port has to retry the bind.
+- Touch sliders: refreshes skip the held slider (touch may not focus it), and a
+  swipe that turns into a scroll (pointercancel) restores the old value.
+
+2026-12-24  Web panel for paired phones and tablets
+- src/web_access.rs: single-use 6-digit code (5 min, 5 tries) gives a device a
+  random token in an HttpOnly cookie; web-devices.json keeps only its hash.
+  Tokens last until removed (cookie renewed on each open, 400-day browser max).
+- Loopback still needs no pairing. Others need a private IPv4 address, an IP or
+  .local Host header (blocks DNS rebinding), and a token.
+- tiny_http waits for the rest of a body before answering, so network requests
+  run on their own threads. On Windows its drop cannot wake a 0.0.0.0 listener;
+  WebPanel connects to loopback itself.
+- To test LAN access in a container: `unshare -n` with a 192.168 address on lo.
+
+2026-12-24  Web panel tabs and mute
+- Tabs show at 900 px and below or on touch-first devices; `data-in` on an
+  element lists its tabs. Mouse-driven desktops keep the full page.
+- Mute sets a fader to 0, like the app. The server keeps the last level so any
+  device can unmute; if it never saw one, it restores 50%, not 100%.
+
+2026-12-24  Live faders in the web panel
+- Drags post {"live": true}, which skips the slow state reply. One request is in
+  flight at a time and only the newest level is sent next.
+- The final post carries "from" (level when the drag began); otherwise unmuting
+  after a drag to 0 would restore 1%.
+- Windows CI: two `Instant::now()` calls can be equal, so an expiry check must
+  treat "exactly now" as expired everywhere.
+
+2026-12-24  Windows signing (Azure Artifact Signing)
+- sign-windows.yml: Inno Setup stops to have its uninstaller signed when
+  SignedUninstaller is set without a SignTool, so no signing library is needed.
+- Repositories created after 2026-07-15 have ID-based OIDC subjects; copying the
+  older format from another project fails at the Azure login.
+- README has a download button for the signed installer. It links to releases/latest, so it
+  works only once a release includes coldsteel-windows-x86_64-setup.exe (v0.2.0 does not).
+
+2026-12-24  CachyOS/Arch package in releases
+- build.yml builds it in an archlinux container and installs, runs and removes it.
+- `pacman -U <url>` rejects unsigned packages by default; a downloaded file is accepted.
+- pkgver in PKGBUILD must be bumped with Cargo.toml; release.yml checks it.

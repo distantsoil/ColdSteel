@@ -1,10 +1,10 @@
 # Maintainer: Mark Crowle-Groves
-# Local development package: run `makepkg -si` from packaging/arch.
+# Builds this checkout: run `makepkg -si` from packaging/arch. Releases include the result.
 # For AUR, replace source=() with a release tarball and checksum.
 # Installs /usr/bin/coldsteel, which is package-managed: the in-app updater
 # refuses to self-update it, so upgrades come from pacman / this PKGBUILD.
 pkgname=coldsteel
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Linux control and PipeWire mixer for SteelSeries Arctis headsets"
 arch=('x86_64' 'aarch64')

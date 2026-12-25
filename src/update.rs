@@ -14,6 +14,8 @@ use std::process::Command;
 use minisign_verify::{PublicKey, Signature};
 use serde_json::Value;
 
+use crate::fsutil::home_dir;
+
 pub const REPO: &str = "distantsoil/ColdSteel";
 const USER_AGENT: &str = "coldsteel-updater";
 const MINISIGN_PUBLIC_KEY: &str = include_str!("../packaging/coldsteel-minisign.pub");
@@ -152,6 +154,15 @@ pub fn install_to(
     replace_file(&download, dest)?;
     let _ = fs::remove_file(&download);
     let _ = fs::remove_file(&signature);
+    if let Some(bundle) = app_bundle(dest) {
+        resign_bundle(bundle).map_err(|e| {
+            format!(
+                "installed {}, but could not re-sign {}: {e}. If ColdSteel does not start again, reinstall it from the DMG",
+                release.version,
+                bundle.display()
+            )
+        })?;
+    }
     if restart_service {
         restart_mixer_service();
     }
@@ -285,21 +296,6 @@ fn compare_versions(a: &(Vec<u64>, Option<Vec<PreId>>), b: &(Vec<u64>, Option<Ve
     }
 }
 
-fn home_dir() -> Result<PathBuf, String> {
-    #[cfg(windows)]
-    let key = env::var("USERPROFILE")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| env::var("HOME").ok().filter(|s| !s.is_empty()))
-        .ok_or_else(|| "USERPROFILE/HOME is not set".to_string())?;
-    #[cfg(not(windows))]
-    let key = env::var("HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "HOME is not set".to_string())?;
-    Ok(PathBuf::from(key))
-}
-
 fn cache_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
     let base = env::var("LOCALAPPDATA")
@@ -321,7 +317,7 @@ fn cache_dir() -> Result<PathBuf, String> {
 
 fn install_path() -> Result<PathBuf, String> {
     let current = env::current_exe().map_err(|e| format!("current exe: {e}"))?;
-    let home = home_dir()?;
+    let home = home_dir().ok_or("home directory is not set")?;
     let writable = dir_writable(current.parent().unwrap_or(Path::new(".")));
     install_dest(&current, writable, Path::new(&home))
 }
@@ -345,6 +341,14 @@ fn install_dest(
     if current_dir_writable {
         return Ok(current.to_path_buf());
     }
+    // Run from the DMG, or from the read-only copy macOS makes of a downloaded
+    // app that was not moved; a stray ~/.local/bin binary would not help.
+    if let Some(bundle) = app_bundle(current) {
+        return Err(format!(
+            "cannot update {} in place; move ColdSteel to the Applications folder, open it from there and try again",
+            bundle.display()
+        ));
+    }
     #[cfg(windows)]
     {
         return Ok(home
@@ -357,6 +361,30 @@ fn install_dest(
     #[cfg(not(windows))]
     {
         Ok(home.join(".local/bin/coldsteel"))
+    }
+}
+
+/// The enclosing `X.app` when `exe` is `X.app/Contents/MacOS/<name>`.
+fn app_bundle(exe: &Path) -> Option<&Path> {
+    let bundle = exe.ancestors().nth(3)?;
+    let inside = exe.parent()? == bundle.join("Contents").join("MacOS");
+    (inside && bundle.extension()? == "app").then_some(bundle)
+}
+
+/// Replacing the executable breaks the bundle's signature; seal it again ad hoc.
+fn resign_bundle(bundle: &Path) -> Result<(), String> {
+    let output = Command::new("codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(bundle)
+        .output()
+        .map_err(|e| format!("codesign: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "codesign failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
     }
 }
 
@@ -393,10 +421,12 @@ fn replace_file(src: &Path, dest: &Path) -> Result<(), String> {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "coldsteel.exe".into())
         ));
+        // Left by the previous update, whose process has normally exited by now.
         let _ = fs::remove_file(&backup);
         if fs::rename(dest, &backup).is_ok() {
             match fs::rename(&tmp, dest) {
                 Ok(()) => {
+                    // Fails while the old binary still runs; the next update removes it.
                     let _ = fs::remove_file(&backup);
                     return Ok(());
                 }
@@ -654,6 +684,80 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"new-binary");
         assert_eq!(std::fs::read(&src).unwrap(), b"new-binary");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Two updates in a row, each while the installed exe runs: the backup of
+    /// the first must not block the second.
+    #[cfg(windows)]
+    #[test]
+    fn replace_file_handles_running_exe_repeatedly() {
+        let dir = std::env::temp_dir().join(format!("coldsteel-update-running-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let src = PathBuf::from(env::var("ComSpec").unwrap());
+        let dest = dir.join("coldsteel.exe");
+        fs::copy(&src, &dest).unwrap();
+        for _ in 0..2 {
+            // cmd.exe waits for input for as long as its stdin pipe is open.
+            let mut child = Command::new(&dest)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            replace_file(&src, &dest).unwrap();
+            assert!(child.try_wait().unwrap().is_none(), "exe was not running");
+            assert_eq!(fs::read(&dest).unwrap(), fs::read(&src).unwrap());
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn app_bundle_is_detected_only_around_its_executable() {
+        let exe = Path::new("/Applications/ColdSteel.app/Contents/MacOS/coldsteel");
+        assert_eq!(app_bundle(exe), Some(Path::new("/Applications/ColdSteel.app")));
+        for other in [
+            "/usr/local/bin/coldsteel",
+            "/x/ColdSteel/Contents/MacOS/coldsteel",
+            "/x/ColdSteel.app/Contents/Resources/coldsteel",
+            "coldsteel",
+        ] {
+            assert_eq!(app_bundle(Path::new(other)), None, "{other}");
+        }
+
+        let home = Path::new("/Users/user");
+        assert_eq!(install_dest(exe, true, home).unwrap(), exe);
+        let err = install_dest(exe, false, home).unwrap_err();
+        assert!(err.contains("Applications folder"), "{err}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resign_bundle_restores_the_seal_after_replacing_the_binary() {
+        let dir = std::env::temp_dir().join(format!("coldsteel-update-resign-{}", std::process::id()));
+        let bundle = dir.join("ColdSteel.app");
+        let exe = bundle.join("Contents/MacOS/coldsteel");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(
+            bundle.join("Contents/Info.plist"),
+            include_str!("../packaging/macos/Info.plist"),
+        )
+        .unwrap();
+        let verified = || {
+            Command::new("codesign")
+                .args(["--verify", "--strict"])
+                .arg(&bundle)
+                .status()
+                .unwrap()
+                .success()
+        };
+        fs::copy(env::current_exe().unwrap(), &exe).unwrap();
+        resign_bundle(&bundle).unwrap();
+        assert!(verified());
+        replace_file(&env::current_exe().unwrap(), &exe).unwrap();
+        resign_bundle(&bundle).unwrap();
+        assert!(verified());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

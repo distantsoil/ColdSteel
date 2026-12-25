@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 
-use crate::app::{App, AppSnapshot};
-use crate::config::{DialMode, CHANNELS};
+use crate::app::{App, AppError, AppSnapshot};
+use crate::config::{DialMode, MixerState, CHANNELS};
 use crate::mixer;
 use crate::player;
 use crate::presets;
@@ -18,6 +18,7 @@ use crate::protocol::{
 use crate::replay::{self, ReplayStatus};
 use crate::sonar::{self, ChannelFx, EqFilter, FilterType};
 use crate::update::{self, ReleaseInfo};
+use crate::web_access::Access;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -54,6 +55,10 @@ const CH_CHAT: Color32 = Color32::from_rgb(77, 166, 255);
 const CH_MEDIA: Color32 = Color32::from_rgb(232, 93, 180);
 const CH_AUX: Color32 = Color32::from_rgb(168, 120, 235);
 const CH_MIC: Color32 = Color32::from_rgb(245, 166, 35);
+/// Mixer strips by index: the channels first, as in `CHANNELS`.
+const STRIPS: [&str; 6] = ["game", "chat", "media", "aux", "master", "mic"];
+const MASTER_STRIP: usize = 4;
+const MIC_STRIP: usize = 5;
 const EQ_FREQS: [&str; 10] = [
     "32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
 ];
@@ -70,13 +75,7 @@ pub fn run(tray: bool) -> Result<(), String> {
         let _ = FreeConsole();
     }
     let desktop_cfg = crate::desktop::load_config();
-    #[cfg(target_os = "linux")]
     let start_hidden = tray && desktop_cfg.tray_enabled;
-    #[cfg(not(target_os = "linux"))]
-    let start_hidden = {
-        let _ = tray;
-        false
-    };
     let allow_close = Arc::new(AtomicBool::new(false));
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1440.0, 900.0])
@@ -278,32 +277,6 @@ impl Drop for DeviceWorker {
     }
 }
 
-fn library_preset_names(lib: &presets::PresetLibrary, channel: &str) -> Vec<String> {
-    let mut names: Vec<String> = sonar::preset_names(channel)
-        .into_iter()
-        .map(String::from)
-        .collect();
-    if let Some(map) = lib.channel(channel) {
-        for name in map.keys() {
-            if !names.iter().any(|n| n == name) {
-                names.push(name.clone());
-            }
-        }
-    }
-    names
-}
-
-fn library_has_user_preset(lib: &presets::PresetLibrary, channel: &str, name: &str) -> bool {
-    if presets::is_builtin_preset(channel, name) {
-        return false;
-    }
-    let name = name.trim();
-    if name.is_empty() {
-        return false;
-    }
-    lib.channel(channel).map_or(false, |map| map.contains_key(name))
-}
-
 struct Gui {
     app: App,
     snap: AppSnapshot,
@@ -313,7 +286,6 @@ struct Gui {
     device_sync_guard: Option<Instant>,
     last_refresh: Instant,
     last_replay_refresh: Instant,
-    #[cfg(target_os = "linux")]
     last_tray_refresh: Instant,
     presets_cache: Option<(Option<std::time::SystemTime>, presets::PresetLibrary)>,
     message: String,
@@ -371,18 +343,13 @@ struct Gui {
     preset_creating: bool,
     preset_row_delete: Option<String>,
     icon: Option<egui::TextureHandle>,
-    master_restore: u8,
-    channel_restore: [i32; 4],
-    mic_restore: u8,
-    drag_master: Option<u8>,
-    drag_channel: [Option<i32>; 4],
-    drag_mic: Option<u8>,
+    // Indexed like `STRIPS`.
+    restore_volume: [i32; 6],
+    drag_volume: [Option<i32>; 6],
     meters: crate::meters::Meters,
     meter_display: [f32; 5],
     toast: Option<(String, Instant)>,
-    last_channel_mute: [bool; 4],
-    last_master_mute: bool,
-    last_mic_mute: bool,
+    last_mute: [bool; 6],
     last_hw_mic_mute: Option<bool>,
     last_noise_control: Option<u8>,
     anc_guard: Option<Instant>,
@@ -391,11 +358,17 @@ struct Gui {
     desktop_cfg: crate::desktop::DesktopConfig,
     allow_close: Arc<AtomicBool>,
     pending_hide: bool,
-    #[cfg(target_os = "linux")]
     tray_handle: Option<crate::tray::TrayHandle>,
+    /// Without a user service to run it, the window hosts the mixer daemon.
+    #[cfg(not(target_os = "linux"))]
+    hosted_mixer: Option<mixer::HostedMixer>,
     gamesense_handle: Option<crate::gamesense::GameSenseHandle>,
     gamesense_error: Option<String>,
     gamesense_port_text: String,
+    web_panel: Option<crate::web::WebPanel>,
+    web_panel_error: Option<String>,
+    web_access: Option<Arc<Access>>,
+    web_panel_port_text: String,
     detected_devices: Vec<crate::devices::SteelSeriesDevice>,
     last_device_scan: Instant,
     confirm_delete: Option<String>,
@@ -452,24 +425,14 @@ fn replay_status() -> ReplayStatus {
         status.running = false;
         status.ready = false;
         status.error = Some(
-            "Instant replay is only available on Linux with gpu-screen-recorder.".into(),
+            "Instant replay is not available on this platform yet.".into(),
         );
         status
     }
 }
 
 fn mixer_unavailable_message(error: Option<&str>) -> String {
-    #[cfg(target_os = "linux")]
-    {
-        error
-            .unwrap_or("PipeWire mixer status unavailable")
-            .to_string()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = error;
-        "The PipeWire audio mixer is only available on Linux.".into()
-    }
+    error.unwrap_or("Mixer status unavailable").to_string()
 }
 
 impl Gui {
@@ -485,6 +448,7 @@ impl Gui {
         let initial_active_profile = snap.active_profile.clone();
         let replay_cfg = replay::load_config();
         let gamesense_port_text = desktop_cfg.gamesense_port.to_string();
+        let web_panel_port_text = desktop_cfg.web_panel_port.to_string();
         let chatmix_reporting = desktop_cfg.chatmix_reporting;
         let sonar_icon = desktop_cfg.sonar_icon;
         let (snap_tx, snap_rx) = mpsc::channel();
@@ -509,7 +473,6 @@ impl Gui {
             last_replay_refresh: Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(Instant::now),
-            #[cfg(target_os = "linux")]
             last_tray_refresh: Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(Instant::now),
@@ -568,18 +531,12 @@ impl Gui {
             preset_creating: false,
             preset_row_delete: None,
             icon: load_icon(ctx),
-            master_restore: 80,
-            channel_restore: [100; 4],
-            mic_restore: 100,
-            drag_master: None,
-            drag_channel: [None; 4],
-            drag_mic: None,
+            restore_volume: [100, 100, 100, 100, 80, 100],
+            drag_volume: [None; 6],
             meters: crate::meters::Meters::spawn(),
             meter_display: [0.0; 5],
             toast: None,
-            last_channel_mute: [false; 4],
-            last_master_mute: false,
-            last_mic_mute: false,
+            last_mute: [false; 6],
             last_hw_mic_mute: None,
             last_noise_control: None,
             anc_guard: None,
@@ -588,11 +545,16 @@ impl Gui {
             desktop_cfg,
             allow_close,
             pending_hide: start_hidden,
-            #[cfg(target_os = "linux")]
             tray_handle: None,
+            #[cfg(not(target_os = "linux"))]
+            hosted_mixer: Some(mixer::HostedMixer::spawn()),
             gamesense_handle: None,
             gamesense_error: None,
             gamesense_port_text,
+            web_panel: None,
+            web_panel_error: None,
+            web_access: None,
+            web_panel_port_text,
             detected_devices: Vec::new(),
             last_device_scan: Instant::now(),
             confirm_delete: None,
@@ -663,7 +625,6 @@ impl Gui {
                 _ => {}
             }
         }
-        #[cfg(target_os = "linux")]
         if gui.desktop_cfg.tray_enabled {
             match crate::tray::TrayHandle::start(ctx.clone(), gui.allow_close.clone()) {
                 Ok(handle) => gui.tray_handle = Some(handle),
@@ -680,31 +641,20 @@ impl Gui {
                 Err(e) => gui.gamesense_error = Some(e),
             }
         }
+        gui.restart_web_panel();
         gui.detected_devices = crate::devices::detect();
         gui
     }
 
     fn tray_active(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            self.tray_handle.is_some()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
-        }
+        self.tray_handle.is_some()
     }
 
     fn hide_main_window(&self, ctx: &egui::Context) {
-        #[cfg(target_os = "linux")]
         if self.pending_hide {
             crate::tray::hide_main_window_startup(ctx);
         } else {
             crate::tray::hide_main_window(ctx);
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = ctx;
         }
     }
 
@@ -731,7 +681,6 @@ impl Gui {
             }
         }
         self.poll_update();
-        #[cfg(target_os = "linux")]
         if self.last_tray_refresh.elapsed() >= Duration::from_secs(1) {
             self.last_tray_refresh = Instant::now();
             if let Some(handle) = &self.tray_handle {
@@ -821,43 +770,16 @@ impl Gui {
     }
 
     fn remember_mute_state(&mut self) {
-        for (i, _) in CHANNELS.iter().enumerate() {
-            self.last_channel_mute[i] = self.channel_volume(i) == 0;
-        }
-        self.last_master_mute = self.master_volume() == 0;
-        self.last_mic_mute = self.mic_volume() == 0;
+        self.last_mute = std::array::from_fn(|strip| self.strip_volume(strip) == 0);
         self.last_hw_mic_mute = self.snap.device.status.map(|s| s.mic_muted);
     }
 
     fn watch_mute_toasts(&mut self) {
-        for (i, channel) in CHANNELS.iter().enumerate() {
-            let muted = self.channel_volume(i) == 0;
-            if muted != self.last_channel_mute[i] {
-                self.push_toast(if muted {
-                    format!("{} muted", channel_title(channel))
-                } else {
-                    format!("{} unmuted", channel_title(channel))
-                });
-                self.last_channel_mute[i] = muted;
+        for strip in 0..STRIPS.len() {
+            let muted = self.strip_volume(strip) == 0;
+            if muted != self.last_mute[strip] {
+                self.strip_mute_toast(strip, muted);
             }
-        }
-        let master_mute = self.master_volume() == 0;
-        if master_mute != self.last_master_mute {
-            self.push_toast(if master_mute {
-                "Master muted".into()
-            } else {
-                "Master unmuted".into()
-            });
-            self.last_master_mute = master_mute;
-        }
-        let mic_mute = self.mic_volume() == 0;
-        if mic_mute != self.last_mic_mute {
-            self.push_toast(if mic_mute {
-                "Microphone muted".into()
-            } else {
-                "Microphone unmuted".into()
-            });
-            self.last_mic_mute = mic_mute;
         }
         if let Some(hw) = self.snap.device.status.map(|s| s.mic_muted) {
             if self.last_hw_mic_mute != Some(hw) {
@@ -1054,6 +976,28 @@ impl Gui {
         }
     }
 
+    /// Keeps the state a mixer edit returned, or shows its error; true on success.
+    fn store_state(&mut self, result: Result<MixerState, AppError>) -> bool {
+        match result {
+            Ok(state) => {
+                self.snap.mixer.state = state;
+                true
+            }
+            Err(e) => {
+                self.message = e.to_string();
+                false
+            }
+        }
+    }
+
+    fn set_channel_preset(&mut self, channel: &str, preset: &str) -> bool {
+        let ok = self.store_state(self.app.set_channel_preset(channel, preset));
+        if ok {
+            self.sonar_edit = self.snap.mixer.state.sonar.get(channel).cloned();
+        }
+        ok
+    }
+
     fn device_ok(&self) -> bool {
         self.snap.device.connected
     }
@@ -1170,7 +1114,9 @@ impl Drop for Gui {
         if let Some(handle) = self.gamesense_handle.take() {
             handle.stop();
         }
-        #[cfg(target_os = "linux")]
+        // Joins the daemon so app volumes are restored before the process exits.
+        #[cfg(not(target_os = "linux"))]
+        drop(self.hosted_mixer.take());
         if let Some(handle) = self.tray_handle.take() {
             handle.shutdown();
         }
@@ -1178,6 +1124,12 @@ impl Drop for Gui {
 }
 
 impl eframe::App for Gui {
+    /// Quitting from the macOS menu may end the process without dropping `self`.
+    #[cfg(not(target_os = "linux"))]
+    fn on_exit(&mut self) {
+        drop(self.hosted_mixer.take());
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.pending_hide {
             self.hide_main_window(ctx);
@@ -1504,15 +1456,8 @@ impl Gui {
             .unwrap_or(false);
         let mixer_available = self.snap.mixer.available;
         let volume = self.volume_percent;
-        let replay_state = if !self.replay_controls_enabled() {
-            "Unavailable"
-        } else if self.replay.ready {
-            "On"
-        } else if self.replay.running {
-            "Starting"
-        } else {
-            "Off"
-        };
+        let (replay_state, replay_color) = self.replay_state();
+        let replay_tile = if replay_state == "Ready" { "On" } else { replay_state };
         let replay_caption = format!("Instant replay · {}s clip", self.replay.seconds);
         let tile_w = ((ui.available_width() - 28.0) / 3.0).floor().max(120.0);
         ui.horizontal(|ui| {
@@ -1525,7 +1470,7 @@ impl Gui {
                 if mixer_running { "Running" } else { "Stopped" },
                 CH_GAME,
             );
-            stat_card(ui, tile_w, &replay_caption, replay_state, CH_CHAT);
+            stat_card(ui, tile_w, &replay_caption, replay_tile, CH_CHAT);
         });
         ui.add_space(14.0);
 
@@ -1606,12 +1551,12 @@ impl Gui {
                     let inner = ui.available_width();
                     let ch_gap = 6.0;
                     let tile_w = ((inner - ch_gap * 5.0) / 6.0).floor().max(44.0);
-                    let master = self.master_volume() as i32;
-                    let game = self.channel_volume(0);
-                    let chat = self.channel_volume(1);
-                    let media = self.channel_volume(2);
-                    let aux = self.channel_volume(3);
-                    let mic = self.mic_volume() as i32;
+                    let master = self.strip_volume(MASTER_STRIP);
+                    let game = self.strip_volume(0);
+                    let chat = self.strip_volume(1);
+                    let media = self.strip_volume(2);
+                    let aux = self.strip_volume(3);
+                    let mic = self.strip_volume(MIC_STRIP);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = ch_gap;
                         for (label, value, color) in [
@@ -1669,23 +1614,6 @@ impl Gui {
         });
         ui.add_space(14.0);
 
-        let replay_controls = self.replay_controls_enabled();
-        let replay_state = if !replay_controls {
-            "Unavailable"
-        } else if self.replay.ready {
-            "Ready"
-        } else if self.replay.running {
-            "Starting"
-        } else {
-            "Off"
-        };
-        let replay_color = if self.replay.ready && replay_controls {
-            GOOD
-        } else if self.replay.running && replay_controls {
-            ACCENT
-        } else {
-            TEXT_MUTED
-        };
         let replay_error = self.replay.error.clone();
         let replay_seconds = self.replay_seconds;
         let replay_post_seconds = self.replay_post_seconds;
@@ -1714,47 +1642,64 @@ impl Gui {
                 });
             });
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let toggle_label = if self.replay.running { "Turn off" } else { "Turn on" };
-                let toggle_kind = if self.replay.running {
-                    BtnKind::Primary
-                } else {
-                    BtnKind::Secondary
-                };
-                if ui
-                    .add_enabled_ui(replay_controls, |ui| {
-                        button(ui, toggle_label, toggle_kind)
-                    })
-                    .inner
-                    .clicked()
-                {
-                    self.replay_start_error = None;
-                    match replay::set_enabled(!self.replay.running) {
-                        Ok(status) => self.replay = status,
-                        Err(e) => self.message = e,
-                    }
-                    self.replay_clips = replay::list_clips();
+            self.replay_buttons(ui);
+        });
+    }
+
+    fn replay_state(&self) -> (&'static str, Color32) {
+        if !self.replay_controls_enabled() {
+            ("Unavailable", TEXT_MUTED)
+        } else if self.replay.ready {
+            ("Ready", GOOD)
+        } else if self.replay.running {
+            ("Starting", ACCENT)
+        } else {
+            ("Off", TEXT_MUTED)
+        }
+    }
+
+    fn replay_buttons(&mut self, ui: &mut egui::Ui) {
+        let replay_controls = self.replay_controls_enabled();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let toggle_label = if self.replay.running { "Turn off" } else { "Turn on" };
+            let toggle_kind = if self.replay.running {
+                BtnKind::Primary
+            } else {
+                BtnKind::Secondary
+            };
+            if ui
+                .add_enabled_ui(replay_controls, |ui| {
+                    button(ui, toggle_label, toggle_kind)
+                })
+                .inner
+                .clicked()
+            {
+                self.replay_start_error = None;
+                match replay::set_enabled(!self.replay.running) {
+                    Ok(status) => self.replay = status,
+                    Err(e) => self.message = e,
                 }
-                let ready = self.replay.ready && replay_controls;
-                let save_clicked = ui
-                    .add_enabled_ui(ready, |ui| button(ui, "Save clip", BtnKind::Secondary))
-                    .inner
-                    .clicked();
-                if save_clicked {
-                    match replay::save() {
-                        Ok(msg) => {
-                            self.message = if msg.starts_with("Saving clip") {
-                                msg
-                            } else {
-                                format!("Saved {msg}")
-                            };
-                        }
-                        Err(e) => self.message = e,
+                self.replay_clips = replay::list_clips();
+            }
+            let ready = self.replay.ready && replay_controls;
+            let save_clicked = ui
+                .add_enabled_ui(ready, |ui| button(ui, "Save clip", BtnKind::Secondary))
+                .inner
+                .clicked();
+            if save_clicked {
+                match replay::save() {
+                    Ok(msg) => {
+                        self.message = if msg.starts_with("Saving clip") {
+                            msg
+                        } else {
+                            format!("Saved {msg}")
+                        };
                     }
-                    self.replay_clips = replay::list_clips();
+                    Err(e) => self.message = e,
                 }
-            });
+                self.replay_clips = replay::list_clips();
+            }
         });
     }
 
@@ -1845,22 +1790,7 @@ impl Gui {
 
     fn replay_page(&mut self, ui: &mut egui::Ui) {
         let replay_controls = self.replay_controls_enabled();
-        let replay_state = if !replay_controls {
-            "Unavailable"
-        } else if self.replay.ready {
-            "Ready"
-        } else if self.replay.running {
-            "Starting"
-        } else {
-            "Off"
-        };
-        let replay_color = if self.replay.ready && replay_controls {
-            GOOD
-        } else if self.replay.running && replay_controls {
-            ACCENT
-        } else {
-            TEXT_MUTED
-        };
+        let (replay_state, replay_color) = self.replay_state();
         page_header(ui, "Replay", "Instant replay, clips and playback", |ui| {
             status_pill(ui, replay_state, replay_color);
         });
@@ -1895,47 +1825,7 @@ impl Gui {
                     });
             }
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let toggle_label = if self.replay.running { "Turn off" } else { "Turn on" };
-                let toggle_kind = if self.replay.running {
-                    BtnKind::Primary
-                } else {
-                    BtnKind::Secondary
-                };
-                if ui
-                    .add_enabled_ui(replay_controls, |ui| {
-                        button(ui, toggle_label, toggle_kind)
-                    })
-                    .inner
-                    .clicked()
-                {
-                    self.replay_start_error = None;
-                    match replay::set_enabled(!self.replay.running) {
-                        Ok(status) => self.replay = status,
-                        Err(e) => self.message = e,
-                    }
-                    self.replay_clips = replay::list_clips();
-                }
-                let ready = self.replay.ready && replay_controls;
-                let save_clicked = ui
-                    .add_enabled_ui(ready, |ui| button(ui, "Save clip", BtnKind::Secondary))
-                    .inner
-                    .clicked();
-                if save_clicked {
-                    match replay::save() {
-                        Ok(msg) => {
-                            self.message = if msg.starts_with("Saving clip") {
-                                msg
-                            } else {
-                                format!("Saved {msg}")
-                            };
-                        }
-                        Err(e) => self.message = e,
-                    }
-                    self.replay_clips = replay::list_clips();
-                }
-            });
+            self.replay_buttons(ui);
             ui.add_space(10.0);
             let mut seconds = self.replay_seconds as f64;
             let mut post_seconds = self.replay_post_seconds as f64;
@@ -2427,7 +2317,7 @@ impl Gui {
         let device_title = self.snap.device.description.to_uppercase();
         let status = self.snap.device.status;
         let online = status.map(|s| s.headset.online).unwrap_or(false);
-        let muted = self.mic_volume() == 0;
+        let muted = self.strip_volume(MIC_STRIP) == 0;
         let tab = self.engine_tab;
         ui.allocate_ui_with_layout(
             egui::vec2(width, height),
@@ -2663,21 +2553,9 @@ impl Gui {
         card(ui, |ui| {
             card_header(ui, "AUDIO", |_ui| {});
             ui.add_space(10.0);
-            let value_text = format!("{}%", self.volume_percent);
-            let response = engine_slider_row(ui, "Volume", &value_text, |ui, width| {
-                let mut volume = self.volume_percent as f64;
-                let response = h_slider(ui, &mut volume, 0.0..=100.0, 1.0, false, width, ACCENT);
-                let next = volume.round().clamp(0.0, 100.0) as u8;
-                if next != self.volume_percent {
-                    self.volume_percent = next;
-                }
-                if response.dragged() {
-                    self.engine_editing = true;
-                }
-                response
-            });
-            if slider_released(&response) {
-                self.engine_editing = false;
+            let text = format!("{}%", self.volume_percent);
+            let editing = &mut self.engine_editing;
+            if engine_slider(ui, "Volume", &text, &mut self.volume_percent, 0.0..=100.0, editing) {
                 let attenuation = mixer::attenuation_from_volume_percent(self.volume_percent);
                 self.device_set(
                     move |app| app.with_device(|d| d.set_volume_attenuation(attenuation)),
@@ -2698,21 +2576,9 @@ impl Gui {
                     );
                 }
             }
-            let value_text = SIDETONE_LABELS[self.sidetone.min(3) as usize].to_string();
-            let response = engine_slider_row(ui, "Sidetone", &value_text, |ui, width| {
-                let mut sidetone = self.sidetone as f64;
-                let response = h_slider(ui, &mut sidetone, 0.0..=3.0, 1.0, false, width, ACCENT);
-                let next = sidetone.round().clamp(0.0, 3.0) as u8;
-                if next != self.sidetone {
-                    self.sidetone = next;
-                }
-                if response.dragged() {
-                    self.engine_editing = true;
-                }
-                response
-            });
-            if slider_released(&response) {
-                self.engine_editing = false;
+            let text = SIDETONE_LABELS[self.sidetone.min(3) as usize];
+            let editing = &mut self.engine_editing;
+            if engine_slider(ui, "Sidetone", text, &mut self.sidetone, 0.0..=3.0, editing) {
                 let sidetone = self.sidetone;
                 self.device_job_with(
                     move |app| app.with_device(|d| d.set_sidetone(sidetone)),
@@ -2724,21 +2590,9 @@ impl Gui {
                     },
                 );
             }
-            let value_text = format!("{}", self.mic_gain);
-            let response = engine_slider_row(ui, "Microphone", &value_text, |ui, width| {
-                let mut mic = self.mic_gain as f64;
-                let response = h_slider(ui, &mut mic, 1.0..=10.0, 1.0, false, width, ACCENT);
-                let next = mic.round().clamp(1.0, 10.0) as u8;
-                if next != self.mic_gain {
-                    self.mic_gain = next;
-                }
-                if response.dragged() {
-                    self.engine_editing = true;
-                }
-                response
-            });
-            if slider_released(&response) {
-                self.engine_editing = false;
+            let text = self.mic_gain.to_string();
+            let editing = &mut self.engine_editing;
+            if engine_slider(ui, "Microphone", &text, &mut self.mic_gain, 1.0..=10.0, editing) {
                 let mic_gain = self.mic_gain;
                 self.device_job_with(
                     move |app| app.with_device(|d| d.set_mic_gain(mic_gain)),
@@ -2810,42 +2664,18 @@ impl Gui {
                     );
                 }
             });
-            let value_text = format!("{}", self.led_brightness);
-            let response = engine_slider_row(ui, "Mic LED brightness", &value_text, |ui, width| {
-                let mut value = self.led_brightness as f64;
-                let response = h_slider(ui, &mut value, 1.0..=10.0, 1.0, false, width, ACCENT);
-                let next = value.round().clamp(1.0, 10.0) as u8;
-                if next != self.led_brightness {
-                    self.led_brightness = next;
-                }
-                if response.dragged() {
-                    self.engine_editing = true;
-                }
-                response
-            });
-            if slider_released(&response) {
-                self.engine_editing = false;
+            let text = self.led_brightness.to_string();
+            let editing = &mut self.engine_editing;
+            if engine_slider(ui, "Mic LED brightness", &text, &mut self.led_brightness, 1.0..=10.0, editing) {
                 let brightness = self.led_brightness;
                 self.device_set(
                     move |app| app.with_device(|d| d.set_brightness(brightness)),
                     "Mic LED brightness updated",
                 );
             }
-            let value_text = format!("{}", self.oled_brightness);
-            let response = engine_slider_row(ui, "OLED brightness", &value_text, |ui, width| {
-                let mut value = self.oled_brightness as f64;
-                let response = h_slider(ui, &mut value, 1.0..=10.0, 1.0, false, width, ACCENT);
-                let next = value.round().clamp(1.0, 10.0) as u8;
-                if next != self.oled_brightness {
-                    self.oled_brightness = next;
-                }
-                if response.dragged() {
-                    self.engine_editing = true;
-                }
-                response
-            });
-            if slider_released(&response) {
-                self.engine_editing = false;
+            let text = self.oled_brightness.to_string();
+            let editing = &mut self.engine_editing;
+            if engine_slider(ui, "OLED brightness", &text, &mut self.oled_brightness, 1.0..=10.0, editing) {
                 let brightness = self.oled_brightness;
                 self.device_set(
                     move |app| app.with_device(|d| d.set_oled_brightness(brightness)),
@@ -3124,19 +2954,25 @@ impl Gui {
             SonarTab::Mixer => self.sonar_mixer(ui),
             tab => {
                 if let Some(channel) = tab.channel() {
-                    self.sonar_channel_page(ui, channel);
+                    if !mixer::HAS_EFFECTS {
+                        ui.label(RichText::new(mixer::NO_EFFECTS).size(12.0).color(WARN));
+                        ui.add_space(6.0);
+                    }
+                    ui.add_enabled_ui(mixer::HAS_EFFECTS, |ui| {
+                        self.sonar_channel_page(ui, channel)
+                    });
                 }
             }
         });
     }
 
     fn update_meters(&mut self) {
-        let raw = self.meters.levels();
+        let raw = self.meters.levels(&self.snap.mixer.state.app_routes);
         let mut vols = [0.0f32; 5];
         for (i, v) in vols.iter_mut().take(4).enumerate() {
-            *v = self.channel_volume(i) as f32 / 100.0;
+            *v = self.strip_volume(i) as f32 / 100.0;
         }
-        vols[4] = self.mic_volume() as f32 / 100.0;
+        vols[4] = self.strip_volume(MIC_STRIP) as f32 / 100.0;
         for i in 0..5 {
             let raw = raw[i];
             let norm = if raw > 0.0005 {
@@ -3157,7 +2993,6 @@ impl Gui {
     }
 
     fn sonar_mixer(&mut self, ui: &mut egui::Ui) {
-        #[cfg(target_os = "linux")]
         ui.ctx().request_repaint_after(Duration::from_millis(33));
         let total_w = ui.available_width();
         let available_h = ui.available_height().max(320.0);
@@ -3172,23 +3007,15 @@ impl Gui {
             .iter()
             .cloned()
             .fold(0.0f32, f32::max)
-            * (self.master_volume() as f32 / 100.0);
+            * (self.strip_volume(MASTER_STRIP) as f32 / 100.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            self.master_strip(ui, strip_w, strip_h, apps_h, fader_h, master_level);
-            for (index, channel) in CHANNELS.iter().enumerate() {
-                self.channel_strip(
-                    ui,
-                    index,
-                    *channel,
-                    strip_w,
-                    strip_h,
-                    apps_h,
-                    fader_h,
-                    self.meter_display[index],
-                );
+            let meters = self.meter_display;
+            let strips = [MASTER_STRIP, 0, 1, 2, 3, MIC_STRIP];
+            let levels = [master_level, meters[0], meters[1], meters[2], meters[3], meters[4]];
+            for (strip, level) in strips.into_iter().zip(levels) {
+                self.mixer_strip(ui, strip, strip_w, strip_h, apps_h, fader_h, level);
             }
-            self.mic_strip(ui, strip_w, strip_h, apps_h, fader_h, self.meter_display[4]);
         });
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -3202,23 +3029,31 @@ impl Gui {
         });
     }
 
-    fn master_strip(
+    /// One mixer strip; `strip` indexes `STRIPS`.
+    fn mixer_strip(
         &mut self,
         ui: &mut egui::Ui,
+        strip: usize,
         width: f32,
         height: f32,
         apps_h: f32,
         fader_h: f32,
         level: f32,
     ) {
-        let color = CH_MASTER;
-        let volume = self.master_volume() as i32;
+        let scope = STRIPS[strip];
+        let color = channel_color(scope);
+        let is_channel = strip < CHANNELS.len();
+        let volume = self.strip_volume(strip);
         let muted = volume == 0;
+        let enabled = strip != MIC_STRIP
+            || self.snap.mixer.info.as_ref().is_some_and(|info| info.mic_source.is_some());
+        let row = egui::Layout::left_to_right(egui::Align::Center);
+        let centered = egui::Layout::top_down(egui::Align::Center);
         ui.allocate_ui_with_layout(
             egui::vec2(width, height),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
-                egui::Frame::new()
+                let frame = egui::Frame::new()
                     .fill(BG_SURFACE)
                     .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
                     .corner_radius(10.0)
@@ -3228,19 +3063,27 @@ impl Gui {
                         ui.set_min_size(egui::vec2(inner_w, (height - 22.0).max(0.0)));
                         ui.set_max_width(inner_w);
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(inner_w, 24.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                channel_dot(ui, color);
-                                ui.label(RichText::new("MASTER").size(12.0).strong().color(color));
-                            },
-                        );
+                        ui.allocate_ui_with_layout(egui::vec2(inner_w, 24.0), row, |ui| {
+                            let title = if strip == MASTER_STRIP {
+                                "MASTER"
+                            } else {
+                                channel_title(scope)
+                            };
+                            channel_dot(ui, color);
+                            ui.label(RichText::new(title).size(12.0).strong().color(color));
+                            if strip == MASTER_STRIP {
+                                return;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if button_sized(ui, "EQ", BtnKind::Ghost, 34.0, 22.0).clicked() {
+                                    self.sonar_tab = sonar_tab_for_channel(scope);
+                                    self.sonar_edit = None;
+                                }
+                            });
+                        });
                         ui.add_space(8.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(inner_w, 32.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
+                        ui.allocate_ui_with_layout(egui::vec2(inner_w, 32.0), row, |ui| {
+                            if strip == MASTER_STRIP {
                                 let (rect, _) = ui.allocate_exact_size(
                                     egui::vec2(ui.available_width(), 32.0),
                                     egui::Sense::hover(),
@@ -3259,236 +3102,91 @@ impl Gui {
                                     egui::FontId::proportional(11.5),
                                     TEXT_MUTED,
                                 );
-                            },
-                        );
+                                return;
+                            }
+                            ui.add_enabled_ui(mixer::HAS_EFFECTS, |ui| {
+                                self.preset_combo(ui, scope, (inner_w - 8.0).max(40.0))
+                            });
+                        });
                         ui.add_space(6.0);
-                        self.strip_device_row(ui, None, inner_w, volume);
+                        self.strip_device_row(ui, scope, inner_w, volume);
                         ui.add_space(8.0);
                         let mut fader_value = volume;
+                        let reset = if strip == MASTER_STRIP { 80 } else { 100 };
                         let response = ui
-                            .allocate_ui_with_layout(
-                                egui::vec2(inner_w, fader_h),
-                                egui::Layout::top_down(egui::Align::Center),
-                                |ui| {
+                            .add_enabled_ui(enabled, |ui| {
+                                let size = egui::vec2(inner_w, fader_h);
+                                ui.allocate_ui_with_layout(size, centered, |ui| {
                                     volume_fader(
                                         ui,
                                         &mut fader_value,
                                         fader_h,
                                         color,
                                         muted,
-                                        80,
+                                        reset,
                                         level,
                                     )
-                                },
-                            )
+                                })
+                                .inner
+                            })
                             .inner;
                         if response.changed() {
-                            self.drag_master = Some(fader_value as u8);
-                            if let Some(target) = self
-                                .snap
-                                .mixer
-                                .info
-                                .as_ref()
-                                .and_then(|info| info.target.clone())
-                            {
-                                if let Err(e) =
-                                    self.app.set_sink_volume(&target, fader_value as u8)
-                                {
-                                    self.message = e.to_string();
-                                } else if let Some(info) = self.snap.mixer.info.as_mut() {
-                                    info.target_volume = Some(fader_value as u8);
-                                }
-                            }
-                        }
-                        if slider_released(&response) {
-                            self.drag_master = None;
-                            self.message = "Output volume updated".into();
-                        }
-                        if fader_value > 0 {
-                            self.master_restore = fader_value as u8;
-                        }
-                        ui.add_space(8.0);
-                        let mute_label = if muted { "Muted" } else { "Mute" };
-                        let mute_kind = if muted {
-                            BtnKind::Danger
-                        } else {
-                            BtnKind::Secondary
-                        };
-                        let mute_clicked = ui
-                            .allocate_ui_with_layout(
-                                egui::vec2(inner_w, 28.0),
-                                egui::Layout::top_down(egui::Align::Center),
-                                |ui| button_sized(ui, mute_label, mute_kind, 76.0, 28.0),
-                            )
-                            .inner
-                            .clicked();
-                        if mute_clicked {
-                            let next = if fader_value == 0 {
-                                self.master_restore.max(1)
-                            } else {
-                                0
-                            };
-                            if let Some(target) = self
-                                .snap
-                                .mixer
-                                .info
-                                .as_ref()
-                                .and_then(|info| info.target.clone())
-                            {
-                                match self.app.set_sink_volume(&target, next) {
-                                    Ok(()) => {
-                                        if let Some(info) = self.snap.mixer.info.as_mut() {
-                                            info.target_volume = Some(next);
-                                        }
-                                        self.push_toast(if next == 0 {
-                                            "Master muted".into()
-                                        } else {
-                                            "Master unmuted".into()
-                                        });
-                                        self.last_master_mute = next == 0;
-                                    }
-                                    Err(e) => self.message = e.to_string(),
-                                }
-                            }
-                        }
-                        ui.add_space(8.0);
-                        self.apps_box(ui, "master", inner_w, apps_h, color);
-                    });
-            },
-        );
-    }
-
-    fn channel_strip(
-        &mut self,
-        ui: &mut egui::Ui,
-        index: usize,
-        channel: &str,
-        width: f32,
-        height: f32,
-        apps_h: f32,
-        fader_h: f32,
-        level: f32,
-    ) {
-        let color = channel_color(channel);
-        let title = channel_title(channel);
-        let volume = self.channel_volume(index);
-        let muted = volume == 0;
-        let tab = sonar_tab_for_channel(channel);
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, height),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                let strip_response = egui::Frame::new()
-                    .fill(BG_SURFACE)
-                    .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(10.0)
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        let inner_w = ui.available_width();
-                        ui.set_min_size(egui::vec2(inner_w, (height - 22.0).max(0.0)));
-                        ui.set_max_width(inner_w);
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(inner_w, 24.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                channel_dot(ui, color);
-                                ui.label(RichText::new(title).size(12.0).strong().color(color));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if button_sized(ui, "EQ", BtnKind::Ghost, 34.0, 22.0)
-                                            .clicked()
-                                        {
-                                            self.sonar_tab = tab;
-                                            self.sonar_edit = None;
-                                        }
-                                    },
-                                );
-                            },
-                        );
-                        ui.add_space(8.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(inner_w, 32.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| self.preset_combo(ui, channel, (inner_w - 8.0).max(40.0)),
-                        );
-                        ui.add_space(6.0);
-                        self.strip_device_row(ui, Some(channel), inner_w, volume);
-                        ui.add_space(8.0);
-                        let mut fader_value = volume;
-                        let response = ui
-                            .allocate_ui_with_layout(
-                                egui::vec2(inner_w, fader_h),
-                                egui::Layout::top_down(egui::Align::Center),
-                                |ui| {
-                                    volume_fader(
-                                        ui,
-                                        &mut fader_value,
-                                        fader_h,
-                                        color,
-                                        muted,
-                                        100,
-                                        level,
-                                    )
-                                },
-                            )
-                            .inner;
-                        if response.changed() {
-                            self.drag_channel[index] = Some(fader_value);
-                            match self.app.set_channel_volume(channel, fader_value) {
-                                Ok(state) => {
-                                    self.snap.mixer.state = state;
+                            self.drag_volume[strip] = Some(fader_value);
+                            match self.set_strip_volume(strip, fader_value) {
+                                Ok(_) if is_channel => {
                                     self.message =
-                                        format!("{} volume {fader_value}%", channel_title(channel));
+                                        format!("{} volume {fader_value}%", channel_title(scope));
                                 }
+                                Ok(_) => {}
                                 Err(e) => self.message = e.to_string(),
                             }
                         }
                         if slider_released(&response) {
-                            self.drag_channel[index] = None;
+                            self.drag_volume[strip] = None;
+                            match strip {
+                                MASTER_STRIP => self.message = "Output volume updated".into(),
+                                MIC_STRIP => self.message = "Microphone volume updated".into(),
+                                _ => {}
+                            }
                         }
                         if fader_value > 0 {
-                            self.channel_restore[index] = fader_value;
+                            self.restore_volume[strip] = fader_value;
                         }
                         ui.add_space(8.0);
-                        let mute_label = if muted { "Muted" } else { "Mute" };
-                        let mute_kind = if muted {
-                            BtnKind::Danger
+                        let (mute_label, mute_kind) = if muted {
+                            ("Muted", BtnKind::Danger)
                         } else {
-                            BtnKind::Secondary
+                            ("Mute", BtnKind::Secondary)
                         };
                         let mute_clicked = ui
-                            .allocate_ui_with_layout(
-                                egui::vec2(inner_w, 28.0),
-                                egui::Layout::top_down(egui::Align::Center),
-                                |ui| button_sized(ui, mute_label, mute_kind, 76.0, 28.0),
-                            )
+                            .add_enabled_ui(enabled, |ui| {
+                                let size = egui::vec2(inner_w, 28.0);
+                                ui.allocate_ui_with_layout(size, centered, |ui| {
+                                    button_sized(ui, mute_label, mute_kind, 76.0, 28.0)
+                                })
+                                .inner
+                            })
                             .inner
                             .clicked();
                         if mute_clicked {
                             let next = if fader_value == 0 {
-                                self.channel_restore[index].max(1)
+                                self.restore_volume[strip].max(1)
                             } else {
                                 0
                             };
-                            match self.app.set_channel_volume(channel, next) {
-                                Ok(state) => {
-                                    self.snap.mixer.state = state;
-                                    self.push_toast(if next == 0 {
-                                        format!("{} muted", channel_title(channel))
-                                    } else {
-                                        format!("{} unmuted", channel_title(channel))
-                                    });
-                                    self.last_channel_mute[index] = next == 0;
-                                }
+                            match self.set_strip_volume(strip, next) {
+                                Ok(true) => self.strip_mute_toast(strip, next == 0),
+                                Ok(false) => {}
                                 Err(e) => self.message = e.to_string(),
                             }
                         }
                         ui.add_space(8.0);
-                        self.apps_box(ui, channel, inner_w, apps_h, color);
+                        self.apps_box(ui, scope, inner_w, apps_h, color);
                     });
-                let rect = strip_response.response.rect;
+                if !is_channel {
+                    return;
+                }
+                let rect = frame.response.rect;
                 if let Some(drag) = egui::DragAndDrop::payload::<StreamDrag>(ui.ctx()) {
                     let over = ui
                         .input(|i| i.pointer.hover_pos())
@@ -3507,7 +3205,7 @@ impl Gui {
                                 drag.index,
                                 &drag.name,
                                 drag.app_key.as_deref(),
-                                channel,
+                                scope,
                             );
                         }
                     }
@@ -3516,171 +3214,42 @@ impl Gui {
         );
     }
 
-    fn mic_strip(
-        &mut self,
-        ui: &mut egui::Ui,
-        width: f32,
-        height: f32,
-        apps_h: f32,
-        fader_h: f32,
-        level: f32,
-    ) {
-        let color = CH_MIC;
-        let volume = self.mic_volume() as i32;
-        let muted = volume == 0;
-        let has_source = self
-            .snap
-            .mixer
-            .info
-            .as_ref()
-            .and_then(|info| info.mic_source.as_ref())
-            .is_some();
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, height),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                egui::Frame::new()
-                    .fill(BG_SURFACE)
-                    .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(10.0)
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        let inner_w = ui.available_width();
-                        ui.set_min_size(egui::vec2(inner_w, (height - 22.0).max(0.0)));
-                        ui.set_max_width(inner_w);
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(inner_w, 24.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                channel_dot(ui, color);
-                                ui.label(RichText::new("MIC").size(12.0).strong().color(color));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if button_sized(ui, "EQ", BtnKind::Ghost, 34.0, 22.0)
-                                            .clicked()
-                                        {
-                                            self.sonar_tab = SonarTab::Mic;
-                                            self.sonar_edit = None;
-                                        }
-                                    },
-                                );
-                            },
-                        );
-                        ui.add_space(8.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(inner_w, 32.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| self.preset_combo(ui, "mic", (inner_w - 8.0).max(40.0)),
-                        );
-                        ui.add_space(6.0);
-                        self.strip_device_row(ui, Some("mic"), inner_w, volume);
-                        ui.add_space(8.0);
-                        let mut fader_value = volume;
-                        let response = ui
-                            .add_enabled_ui(has_source, |ui| {
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(inner_w, fader_h),
-                                    egui::Layout::top_down(egui::Align::Center),
-                                    |ui| {
-                                        volume_fader(
-                                            ui,
-                                            &mut fader_value,
-                                            fader_h,
-                                            color,
-                                            muted,
-                                            100,
-                                            level,
-                                        )
-                                    },
-                                )
-                                .inner
-                            })
-                            .inner;
-                        if response.changed() {
-                            self.drag_mic = Some(fader_value as u8);
-                            if let Some(source) = self
-                                .snap
-                                .mixer
-                                .info
-                                .as_ref()
-                                .and_then(|info| info.mic_source.clone())
-                            {
-                                if let Err(e) =
-                                    self.app.set_source_volume(&source, fader_value as u8)
-                                {
-                                    self.message = e.to_string();
-                                } else if let Some(info) = self.snap.mixer.info.as_mut() {
-                                    info.mic_volume = Some(fader_value as u8);
-                                }
-                            }
-                        }
-                        if slider_released(&response) {
-                            self.drag_mic = None;
-                            self.message = "Microphone volume updated".into();
-                        }
-                        if fader_value > 0 {
-                            self.mic_restore = fader_value as u8;
-                        }
-                        ui.add_space(8.0);
-                        let mute_label = if muted { "Muted" } else { "Mute" };
-                        let mute_kind = if muted {
-                            BtnKind::Danger
-                        } else {
-                            BtnKind::Secondary
-                        };
-                        let mute_clicked = ui
-                            .add_enabled_ui(has_source, |ui| {
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(inner_w, 28.0),
-                                    egui::Layout::top_down(egui::Align::Center),
-                                    |ui| button_sized(ui, mute_label, mute_kind, 76.0, 28.0),
-                                )
-                                .inner
-                            })
-                            .inner
-                            .clicked();
-                        if mute_clicked {
-                            let next = if fader_value == 0 {
-                                self.mic_restore.max(1)
-                            } else {
-                                0
-                            };
-                            if let Some(source) = self
-                                .snap
-                                .mixer
-                                .info
-                                .as_ref()
-                                .and_then(|info| info.mic_source.clone())
-                            {
-                                match self.app.set_source_volume(&source, next) {
-                                    Ok(()) => {
-                                        if let Some(info) = self.snap.mixer.info.as_mut() {
-                                            info.mic_volume = Some(next);
-                                        }
-                                        self.push_toast(if next == 0 {
-                                            "Microphone muted".into()
-                                        } else {
-                                            "Microphone unmuted".into()
-                                        });
-                                        self.last_mic_mute = next == 0;
-                                    }
-                                    Err(e) => self.message = e.to_string(),
-                                }
-                            }
-                        }
-                        ui.add_space(8.0);
-                        self.apps_box(ui, "mic", inner_w, apps_h, color);
-                    });
-            },
-        );
+    /// `Ok(false)` means there is no output or microphone to set.
+    fn set_strip_volume(&mut self, strip: usize, volume: i32) -> Result<bool, AppError> {
+        if let Some(channel) = CHANNELS.get(strip) {
+            self.snap.mixer.state = self.app.set_channel_volume(channel, volume)?;
+            return Ok(true);
+        }
+        let Some(info) = self.snap.mixer.info.as_mut() else {
+            return Ok(false);
+        };
+        let volume = volume as u8;
+        if strip == MASTER_STRIP {
+            let Some(target) = &info.target else { return Ok(false) };
+            self.app.set_sink_volume(target, volume)?;
+            info.target_volume = Some(volume);
+        } else {
+            let Some(source) = &info.mic_source else { return Ok(false) };
+            self.app.set_source_volume(source, volume)?;
+            info.mic_volume = Some(volume);
+        }
+        Ok(true)
+    }
+
+    fn strip_mute_toast(&mut self, strip: usize, muted: bool) {
+        let name = match strip {
+            MASTER_STRIP => "Master",
+            MIC_STRIP => "Microphone",
+            _ => channel_title(STRIPS[strip]),
+        };
+        self.push_toast(format!("{name} {}", if muted { "muted" } else { "unmuted" }));
+        self.last_mute[strip] = muted;
     }
 
     fn strip_device_row(
         &mut self,
         ui: &mut egui::Ui,
-        channel: Option<&str>,
+        scope: &str,
         width: f32,
         volume: i32,
     ) {
@@ -3690,8 +3259,8 @@ impl Gui {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                match channel {
-                    None => {
+                match scope {
+                    "master" => {
                         let target = self
                             .snap
                             .mixer
@@ -3718,7 +3287,7 @@ impl Gui {
                             TEXT_MUTED,
                         );
                     }
-                    Some("mic") => {
+                    "mic" => {
                         ui.allocate_ui_with_layout(
                             egui::vec2(combo_w, 32.0),
                             egui::Layout::left_to_right(egui::Align::Center),
@@ -3729,14 +3298,16 @@ impl Gui {
                             },
                         );
                     }
-                    Some(name) => {
+                    name => {
                         ui.allocate_ui_with_layout(
                             egui::vec2(combo_w, 32.0),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.set_min_width(combo_w);
                                 ui.set_max_width(combo_w);
-                                self.channel_device_combo(ui, name, combo_w);
+                                ui.add_enabled_ui(mixer::HAS_EFFECTS, |ui| {
+                                    self.channel_device_combo(ui, name, combo_w)
+                                });
                             },
                         );
                     }
@@ -3894,20 +3465,11 @@ impl Gui {
                 }
                 let app_key = app_key.filter(|key| !key.is_empty());
                 let saved = match app_key {
-                    Some(app_key) => match self.app.set_app_route(app_key, channel) {
-                        Ok(state) => {
-                            self.snap.mixer.state = state;
-                            Ok(())
-                        }
-                        Err(e) => Err(e.to_string()),
-                    },
-                    None => Ok(()),
+                    Some(app_key) => self.store_state(self.app.set_app_route(app_key, channel)),
+                    None => true,
                 };
-                match saved {
-                    Ok(()) => {
-                        self.message = format!("{} routed to {}", name, channel_title(channel));
-                    }
-                    Err(e) => self.message = e,
+                if saved {
+                    self.message = format!("{} routed to {}", name, channel_title(channel));
                 }
             }
             Err(e) => self.message = e.to_string(),
@@ -4046,16 +3608,12 @@ impl Gui {
                     .checkbox(&mut suppression, "Noise suppression (RNNoise)")
                     .changed()
                 {
-                    match self.app.set_mic_noise_suppression(suppression) {
-                        Ok(state) => {
-                            self.snap.mixer.state = state;
-                            self.message = if suppression {
-                                "Noise suppression enabled".into()
-                            } else {
-                                "Noise suppression disabled".into()
-                            };
-                        }
-                        Err(e) => self.message = e.to_string(),
+                    if self.store_state(self.app.set_mic_noise_suppression(suppression)) {
+                        self.message = if suppression {
+                            "Noise suppression enabled".into()
+                        } else {
+                            "Noise suppression disabled".into()
+                        };
                     }
                 }
                 if !mixer::rnnoise_ladspa_available() {
@@ -4092,54 +3650,7 @@ impl Gui {
             card(ui, |ui| {
                 card_header(ui, "SOUND MODE", |_ui| {});
                 ui.add_space(10.0);
-                let col_w = ((ui.available_width() - 28.0) / 3.0).floor().max(100.0);
-                let mut apply = false;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    let r1 = slider_field(
-                        ui,
-                        "Bass",
-                        &mut fx.bass,
-                        -12.0,
-                        12.0,
-                        false,
-                        0.5,
-                        1,
-                        " dB",
-                        col_w,
-                        color,
-                    );
-                    apply |= slider_released(&r1);
-                    let r2 = slider_field(
-                        ui,
-                        "Voice",
-                        &mut fx.voice,
-                        -12.0,
-                        12.0,
-                        false,
-                        0.5,
-                        1,
-                        " dB",
-                        col_w,
-                        color,
-                    );
-                    apply |= slider_released(&r2);
-                    let r3 = slider_field(
-                        ui,
-                        "Treble",
-                        &mut fx.treble,
-                        -12.0,
-                        12.0,
-                        false,
-                        0.5,
-                        1,
-                        " dB",
-                        col_w,
-                        color,
-                    );
-                    apply |= slider_released(&r3);
-                });
-                if apply {
+                if tone_sliders(ui, &mut fx, color) {
                     fx.preset = "Custom".into();
                     self.apply_channel_fx(channel, &fx);
                 }
@@ -4167,102 +3678,8 @@ impl Gui {
                 ui.label(RichText::new(EQ_STACK_WARNING).size(11.0).color(WARN));
             }
             ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                for (i, filter) in fx.filters.iter().enumerate() {
-                    let selected = self.selected_filter == i;
-                    let label = if filter.enabled {
-                        format!("{}  {:.0} Hz", i + 1, filter.freq)
-                    } else {
-                        format!("{}  off", i + 1)
-                    };
-                    if filter_chip(ui, &label, selected, color).clicked() {
-                        self.selected_filter = i;
-                    }
-                }
-            });
-            ui.add_space(10.0);
-            if let Some(filter) = fx.filters.get_mut(self.selected_filter) {
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut filter.enabled, "Enabled").changed() {
-                        eq_apply = true;
-                    }
-                    egui::ComboBox::from_id_salt(format!("ftype-{channel}"))
-                        .selected_text(filter.kind.label())
-                        .width(150.0)
-                        .truncate()
-                        .show_ui(ui, |ui| {
-                            for kind in [
-                                FilterType::Peaking,
-                                FilterType::LowShelf,
-                                FilterType::HighShelf,
-                                FilterType::LowPass,
-                                FilterType::HighPass,
-                                FilterType::Notch,
-                            ] {
-                                if ui
-                                    .selectable_value(&mut filter.kind, kind, kind.label())
-                                    .changed()
-                                {
-                                    eq_apply = true;
-                                }
-                            }
-                        });
-                });
-                ui.add_space(8.0);
-                let col_w = ((ui.available_width() - 28.0) / 3.0).floor().max(100.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    let r1 = slider_field(
-                        ui,
-                        "Frequency",
-                        &mut filter.freq,
-                        20.0,
-                        20000.0,
-                        true,
-                        0.0,
-                        0,
-                        " Hz",
-                        col_w,
-                        color,
-                    );
-                    if slider_released(&r1) {
-                        eq_apply = true;
-                    }
-                    let r2 = slider_field(
-                        ui,
-                        "Gain",
-                        &mut filter.gain,
-                        -12.0,
-                        12.0,
-                        false,
-                        0.0,
-                        1,
-                        " dB",
-                        col_w,
-                        color,
-                    );
-                    if slider_released(&r2) {
-                        eq_apply = true;
-                    }
-                    let r3 = slider_field(
-                        ui,
-                        "Q",
-                        &mut filter.q,
-                        0.5,
-                        10.0,
-                        false,
-                        0.0,
-                        2,
-                        "",
-                        col_w,
-                        color,
-                    );
-                    if slider_released(&r3) {
-                        eq_apply = true;
-                    }
-                });
-            }
+            let salt = format!("ftype-{channel}");
+            eq_apply |= filter_editor(ui, &mut fx, &mut self.selected_filter, color, &salt, 10.0);
             if eq_apply {
                 fx.preset = "Custom".into();
                 self.apply_channel_fx(channel, &fx);
@@ -4272,29 +3689,21 @@ impl Gui {
     }
 
     fn apply_channel_fx(&mut self, channel: &str, fx: &ChannelFx) {
-        match self.app.set_channel_fx(channel, fx.clone()) {
-            Ok(state) => {
-                self.snap.mixer.state = state;
-                self.sonar_edit = Some(fx.clone());
-                self.note(Ok(()), "Channel audio updated");
-            }
-            Err(e) => self.message = e.to_string(),
+        if self.store_state(self.app.set_channel_fx(channel, fx.clone())) {
+            self.sonar_edit = Some(fx.clone());
+            self.note(Ok(()), "Channel audio updated");
         }
     }
 
     fn apply_spatial(&mut self, channel: &str, fx: &ChannelFx) {
-        match self.app.set_channel_spatial(
+        if self.store_state(self.app.set_channel_spatial(
             channel,
             fx.spatial,
             Some(fx.spatial_distance),
             Some(fx.spatial_immersion),
-        ) {
-            Ok(state) => {
-                self.snap.mixer.state = state;
-                self.sonar_edit = Some(fx.clone());
-                self.message = "Spatial audio updated".into();
-            }
-            Err(e) => self.message = e.to_string(),
+        )) {
+            self.sonar_edit = Some(fx.clone());
+            self.message = "Spatial audio updated".into();
         }
     }
 
@@ -4307,10 +3716,7 @@ impl Gui {
             .get(channel)
             .map(|fx| fx.preset.clone())
             .unwrap_or_else(|| "Flat".into());
-        let names = {
-            let lib = self.preset_lib();
-            library_preset_names(lib, channel)
-        };
+        let names = self.preset_lib().preset_names(channel);
         let mut chosen = current.clone();
         egui::ComboBox::from_id_salt(format!("preset-{channel}"))
             .selected_text(&current)
@@ -4323,13 +3729,8 @@ impl Gui {
                 }
             });
         if chosen != current {
-            match self.app.set_channel_preset(channel, &chosen) {
-                Ok(state) => {
-                    self.snap.mixer.state = state;
-                    self.sonar_edit = self.snap.mixer.state.sonar.get(channel).cloned();
-                    self.note(Ok(()), "Channel preset applied");
-                }
-                Err(e) => self.message = e.to_string(),
+            if self.set_channel_preset(channel, &chosen) {
+                self.note(Ok(()), "Channel preset applied");
             }
         }
     }
@@ -4373,12 +3774,8 @@ impl Gui {
             } else {
                 Some(chosen.as_str())
             };
-            match self.app.set_channel_target(channel, sink) {
-                Ok(state) => {
-                    self.snap.mixer.state = state;
-                    self.note(Ok(()), "Channel output saved");
-                }
-                Err(e) => self.message = e.to_string(),
+            if self.store_state(self.app.set_channel_target(channel, sink)) {
+                self.note(Ok(()), "Channel output saved");
             }
         }
     }
@@ -4456,12 +3853,8 @@ impl Gui {
         );
         if let Some(resp) = response {
             if resp.changed() {
-                match self.app.set_balance(balance) {
-                    Ok((state, _, _)) => {
-                        self.snap.mixer.state = state;
-                        self.message = "ChatMix updated".into();
-                    }
-                    Err(e) => self.message = e.to_string(),
+                if self.store_state(self.app.set_balance(balance).map(|(state, _, _)| state)) {
+                    self.message = "ChatMix updated".into();
                 }
             }
         }
@@ -4519,44 +3912,18 @@ impl Gui {
             } else {
                 DialMode::Volume
             };
-            match self.app.set_dial_mode(new_mode) {
-                Ok(state) => {
-                    self.snap.mixer.state = state;
-                    self.message = "Dial mode updated".into();
-                }
-                Err(e) => self.message = e.to_string(),
+            if self.store_state(self.app.set_dial_mode(new_mode)) {
+                self.message = "Dial mode updated".into();
             }
         }
     }
 
-    fn master_volume(&self) -> u8 {
-        self.drag_master.unwrap_or_else(|| {
-            self.snap
-                .mixer
-                .info
-                .as_ref()
-                .and_then(|i| i.target_volume)
-                .unwrap_or(0)
-        })
-    }
-
-    fn channel_volume(&self, index: usize) -> i32 {
-        self.drag_channel[index].unwrap_or_else(|| {
-            CHANNELS
-                .get(index)
-                .and_then(|channel| self.snap.mixer.state.channels.get(channel))
-                .unwrap_or(100)
-        })
-    }
-
-    fn mic_volume(&self) -> u8 {
-        self.drag_mic.unwrap_or_else(|| {
-            self.snap
-                .mixer
-                .info
-                .as_ref()
-                .and_then(|i| i.mic_volume)
-                .unwrap_or(0)
+    fn strip_volume(&self, strip: usize) -> i32 {
+        let info = self.snap.mixer.info.as_ref();
+        self.drag_volume[strip].unwrap_or_else(|| match strip {
+            MASTER_STRIP => info.and_then(|i| i.target_volume).unwrap_or(0) as i32,
+            MIC_STRIP => info.and_then(|i| i.mic_volume).unwrap_or(0) as i32,
+            _ => self.snap.mixer.state.channels.get(STRIPS[strip]).unwrap_or(100),
         })
     }
 
@@ -4641,52 +4008,14 @@ impl Gui {
         self.load_preset_draft(&selected);
     }
 
-    fn delete_profile_preset_row(&mut self, channel: &str, name: &str) {
-        let lib_path = presets::presets_path();
-        match presets::delete_preset(&lib_path, channel, name) {
-            Ok(()) => {
-                self.preset_row_delete = None;
-                let was_applied = self
-                    .snap
-                    .mixer
-                    .state
-                    .sonar
-                    .get(channel)
-                    .map(|fx| fx.preset.as_str() == name)
-                    .unwrap_or(false);
-                if was_applied {
-                    match self.app.set_channel_preset(channel, "Flat") {
-                        Ok(state) => {
-                            self.snap.mixer.state = state;
-                            self.sonar_edit = self.snap.mixer.state.sonar.get(channel).cloned();
-                        }
-                        Err(e) => self.message = e.to_string(),
-                    }
-                }
-                self.preset_creating = false;
-                self.load_preset_draft("Flat");
-                self.note(
-                    Ok(()),
-                    &format!("Deleted preset \"{name}\" and selected Flat"),
-                );
-            }
-            Err(e) => self.message = e,
-        }
-    }
-
     fn apply_profile_draft(&mut self, channel: &str) {
         let selected = self.preset_selected.clone();
         if !self.preset_dirty {
-            match self.app.set_channel_preset(channel, &selected) {
-                Ok(state) => {
-                    self.snap.mixer.state = state;
-                    self.sonar_edit = self.snap.mixer.state.sonar.get(channel).cloned();
-                    self.note(
-                        Ok(()),
-                        &format!("Applied preset \"{selected}\" to {}", channel_title(channel)),
-                    );
-                }
-                Err(e) => self.message = e.to_string(),
+            if self.set_channel_preset(channel, &selected) {
+                self.note(
+                    Ok(()),
+                    &format!("Applied preset \"{selected}\" to {}", channel_title(channel)),
+                );
             }
             return;
         }
@@ -4704,16 +4033,12 @@ impl Gui {
         fx.spatial_immersion = current.spatial_immersion;
         fx.spatial_azimuth = current.spatial_azimuth;
         fx.preset = "Custom".into();
-        match self.app.set_channel_fx(channel, fx) {
-            Ok(state) => {
-                self.snap.mixer.state = state;
-                self.sonar_edit = self.snap.mixer.state.sonar.get(channel).cloned();
-                self.note(
-                    Ok(()),
-                    &format!("Applied modified sound to {}", channel_title(channel)),
-                );
-            }
-            Err(e) => self.message = e.to_string(),
+        if self.store_state(self.app.set_channel_fx(channel, fx)) {
+            self.sonar_edit = self.snap.mixer.state.sonar.get(channel).cloned();
+            self.note(
+                Ok(()),
+                &format!("Applied modified sound to {}", channel_title(channel)),
+            );
         }
     }
 
@@ -4737,18 +4062,15 @@ impl Gui {
         fx.spatial_immersion = current.spatial_immersion;
         fx.spatial_azimuth = current.spatial_azimuth;
         match presets::save_preset(lib_path, channel, &name, &fx, self.preset_overwrite) {
-            Ok(saved) => match self.app.set_channel_preset(channel, &saved) {
-                Ok(state) => {
-                    self.snap.mixer.state = state;
-                    self.sonar_edit = self.snap.mixer.state.sonar.get(channel).cloned();
+            Ok(saved) => {
+                if self.set_channel_preset(channel, &saved) {
                     self.load_preset_draft(&saved);
                     self.note(
                         Ok(()),
                         &format!("Saved and applied custom preset \"{saved}\""),
                     );
                 }
-                Err(e) => self.message = e.to_string(),
-            },
+            }
             Err(e) => {
                 self.message = if e.contains("already exists") {
                     format!("{e}. Tick Overwrite to replace it.")
@@ -4764,15 +4086,12 @@ impl Gui {
         let mut fx = self.preset_draft.clone();
         fx.preset = selected.clone();
         match presets::save_preset(lib_path, channel, &selected, &fx, true) {
-            Ok(saved) => match self.app.set_channel_preset(channel, &saved) {
-                Ok(state) => {
-                    self.snap.mixer.state = state;
-                    self.sonar_edit = self.snap.mixer.state.sonar.get(channel).cloned();
+            Ok(saved) => {
+                if self.set_channel_preset(channel, &saved) {
                     self.load_preset_draft(&saved);
                     self.note(Ok(()), &format!("Saved changes to preset \"{saved}\""));
                 }
-                Err(e) => self.message = e.to_string(),
-            },
+            }
             Err(e) => self.message = e,
         }
     }
@@ -4798,14 +4117,8 @@ impl Gui {
                 self.preset_draft.preset = renamed.clone();
                 self.preset_name = renamed.clone();
                 self.preset_rename.clear();
-                if was_applied {
-                    match self.app.set_channel_preset(channel, &renamed) {
-                        Ok(state) => {
-                            self.snap.mixer.state = state;
-                            self.sonar_edit = self.snap.mixer.state.sonar.get(channel).cloned();
-                        }
-                        Err(e) => self.message = e.to_string(),
-                    }
+                if was_applied && !self.set_channel_preset(channel, &renamed) {
+                    return;
                 }
                 self.note(Ok(()), &format!("Renamed preset to \"{renamed}\""));
             }
@@ -4813,36 +4126,18 @@ impl Gui {
         }
     }
 
-    fn delete_profile_preset(&mut self, channel: &str, lib_path: &Path) {
-        let selected = self.preset_selected.clone();
-        match presets::delete_preset(lib_path, channel, &selected) {
-            Ok(()) => {
-                self.preset_delete_confirm = false;
-                let was_applied = self
-                    .snap
-                    .mixer
-                    .state
-                    .sonar
-                    .get(channel)
-                    .map(|fx| fx.preset.as_str() == selected.as_str())
-                    .unwrap_or(false);
-                if was_applied {
-                    match self.app.set_channel_preset(channel, "Flat") {
-                        Ok(state) => {
-                            self.snap.mixer.state = state;
-                            self.sonar_edit = self.snap.mixer.state.sonar.get(channel).cloned();
-                        }
-                        Err(e) => self.message = e.to_string(),
-                    }
-                }
-                self.load_preset_draft("Flat");
-                self.note(
-                    Ok(()),
-                    &format!("Deleted preset \"{selected}\" and selected Flat"),
-                );
-            }
-            Err(e) => self.message = e,
+    fn delete_profile_preset(&mut self, channel: &str, lib_path: &Path, name: &str) {
+        if let Err(e) = presets::delete_preset(lib_path, channel, name) {
+            self.message = e;
+            return;
         }
+        let state = &self.snap.mixer.state;
+        let was_applied = state.sonar.get(channel).is_some_and(|fx| fx.preset == name);
+        self.load_preset_draft("Flat");
+        if was_applied && !self.set_channel_preset(channel, "Flat") {
+            return;
+        }
+        self.note(Ok(()), &format!("Deleted preset \"{name}\" and selected Flat"));
     }
 
     fn profiles(&mut self, ui: &mut egui::Ui) {
@@ -4868,6 +4163,10 @@ impl Gui {
                 header_color,
             );
         });
+        if !mixer::HAS_EFFECTS {
+            ui.label(RichText::new(mixer::NO_EFFECTS).size(12.0).color(WARN));
+            ui.add_space(6.0);
+        }
         ui.label(
             RichText::new(
                 "Pick a channel, choose a preset, tweak the sound, then Save as custom, or click + Create new to start from Flat. Built-in profiles are read-only until saved as custom; Spatial Audio stays with the channel.",
@@ -4897,14 +4196,14 @@ impl Gui {
         let lib_path = presets::presets_path();
         let (names, rows) = {
             let lib = self.preset_lib();
-            let names = library_preset_names(lib, &channel);
+            let names = lib.preset_names(&channel);
             let rows: Vec<(String, bool, bool)> = names
                 .iter()
                 .map(|name| {
                     (
                         name.clone(),
                         presets::is_builtin_preset(&channel, name),
-                        library_has_user_preset(lib, &channel, name),
+                        lib.has_user_preset(&channel, name),
                     )
                 })
                 .collect();
@@ -4921,10 +4220,8 @@ impl Gui {
         let selected_name = self.preset_selected.clone();
         let selected_is_builtin =
             !self.preset_creating && presets::is_builtin_preset(&channel, &selected_name);
-        let selected_is_user = !self.preset_creating && {
-            let lib = self.preset_lib();
-            library_has_user_preset(lib, &channel, &selected_name)
-        };
+        let selected_is_user = !self.preset_creating
+            && self.preset_lib().has_user_preset(&channel, &selected_name);
         let creating = self.preset_creating;
         let row_delete = self.preset_row_delete.clone();
         let avail = ui.available_width();
@@ -5029,7 +4326,7 @@ impl Gui {
         } else if cancel_delete_row {
             self.preset_row_delete = None;
         } else if let Some(name) = confirm_delete_row {
-            self.delete_profile_preset_row(&channel, &name);
+            self.delete_profile_preset(&channel, &lib_path, &name);
         }
         ui.add_space(14.0);
 
@@ -5191,54 +4488,7 @@ impl Gui {
             }
             ui.add_space(10.0);
             if channel != "mic" {
-                let col_w = ((ui.available_width() - 28.0) / 3.0).floor().max(100.0);
-                let mut changed = false;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    let r1 = slider_field(
-                        ui,
-                        "Bass",
-                        &mut self.preset_draft.bass,
-                        -12.0,
-                        12.0,
-                        false,
-                        0.5,
-                        1,
-                        " dB",
-                        col_w,
-                        color,
-                    );
-                    changed |= slider_released(&r1);
-                    let r2 = slider_field(
-                        ui,
-                        "Voice",
-                        &mut self.preset_draft.voice,
-                        -12.0,
-                        12.0,
-                        false,
-                        0.5,
-                        1,
-                        " dB",
-                        col_w,
-                        color,
-                    );
-                    changed |= slider_released(&r2);
-                    let r3 = slider_field(
-                        ui,
-                        "Treble",
-                        &mut self.preset_draft.treble,
-                        -12.0,
-                        12.0,
-                        false,
-                        0.5,
-                        1,
-                        " dB",
-                        col_w,
-                        color,
-                    );
-                    changed |= slider_released(&r3);
-                });
-                if changed {
+                if tone_sliders(ui, &mut self.preset_draft, color) {
                     self.preset_dirty = true;
                 }
                 ui.add_space(10.0);
@@ -5272,104 +4522,15 @@ impl Gui {
                     .color(TEXT_MUTED),
             );
             ui.add_space(8.0);
-            if eq_changed {
-                self.preset_dirty = true;
-            }
-            let mut chip_picked: Option<usize> = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                for (i, filter) in self.preset_draft.filters.iter().enumerate() {
-                    let selected_chip = self.preset_filter == i;
-                    let label = if filter.enabled {
-                        format!("{}  {:.0} Hz", i + 1, filter.freq)
-                    } else {
-                        format!("{}  off", i + 1)
-                    };
-                    if filter_chip(ui, &label, selected_chip, color).clicked() {
-                        chip_picked = Some(i);
-                    }
-                }
-            });
-            if let Some(i) = chip_picked {
-                self.preset_filter = i;
-            }
-            ui.add_space(8.0);
-            let filter_idx = self.preset_filter;
-            if let Some(filter) = self.preset_draft.filters.get_mut(filter_idx) {
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut filter.enabled, "Enabled").changed() {
-                        eq_changed = true;
-                    }
-                    egui::ComboBox::from_id_salt(format!("profiles-ftype-{channel}"))
-                        .selected_text(filter.kind.label())
-                        .width(150.0)
-                        .truncate()
-                        .show_ui(ui, |ui| {
-                            for kind in [
-                                FilterType::Peaking,
-                                FilterType::LowShelf,
-                                FilterType::HighShelf,
-                                FilterType::LowPass,
-                                FilterType::HighPass,
-                                FilterType::Notch,
-                            ] {
-                                if ui
-                                    .selectable_value(&mut filter.kind, kind, kind.label())
-                                    .changed()
-                                {
-                                    eq_changed = true;
-                                }
-                            }
-                        });
-                });
-                ui.add_space(8.0);
-                let col_w = ((ui.available_width() - 28.0) / 3.0).floor().max(100.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    let r1 = slider_field(
-                        ui,
-                        "Frequency",
-                        &mut filter.freq,
-                        20.0,
-                        20000.0,
-                        true,
-                        0.0,
-                        0,
-                        " Hz",
-                        col_w,
-                        color,
-                    );
-                    eq_changed |= slider_released(&r1);
-                    let r2 = slider_field(
-                        ui,
-                        "Gain",
-                        &mut filter.gain,
-                        -12.0,
-                        12.0,
-                        false,
-                        0.0,
-                        1,
-                        " dB",
-                        col_w,
-                        color,
-                    );
-                    eq_changed |= slider_released(&r2);
-                    let r3 = slider_field(
-                        ui,
-                        "Q",
-                        &mut filter.q,
-                        0.5,
-                        10.0,
-                        false,
-                        0.0,
-                        2,
-                        "",
-                        col_w,
-                        color,
-                    );
-                    eq_changed |= slider_released(&r3);
-                });
-            }
+            let salt = format!("profiles-ftype-{channel}");
+            eq_changed |= filter_editor(
+                ui,
+                &mut self.preset_draft,
+                &mut self.preset_filter,
+                color,
+                &salt,
+                8.0,
+            );
             if eq_changed {
                 self.preset_dirty = true;
             }
@@ -5497,7 +4658,7 @@ impl Gui {
             self.rename_profile_preset(channel, lib_path);
         }
         if confirm_delete {
-            self.delete_profile_preset(channel, lib_path);
+            self.delete_profile_preset(channel, lib_path, &selected);
         }
     }
 
@@ -6249,7 +5410,6 @@ impl Gui {
     }
 
     fn settings_desktop_content(&mut self, ui: &mut egui::Ui) {
-        #[cfg(target_os = "linux")]
         {
             card(ui, |ui| {
                 card_header(ui, "SYSTEM TRAY", |_ui| {});
@@ -6291,34 +5451,12 @@ impl Gui {
             });
             ui.add_space(12.0);
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            card(ui, |ui| {
-                card_header(ui, "SYSTEM TRAY", |_ui| {});
-                ui.add_space(10.0);
-                let mut tray_enabled = false;
-                ui.add_enabled_ui(false, |ui| {
-                    ui.checkbox(&mut tray_enabled, "Show system tray icon");
-                });
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("System tray integration is only available on Linux.")
-                        .size(11.5)
-                        .color(TEXT_MUTED),
-                );
-            });
-            ui.add_space(12.0);
-        }
         {
             card(ui, |ui| {
                 card_header(ui, "AUTOSTART", |_ui| {});
                 ui.add_space(10.0);
                 let mut autostart = self.desktop_cfg.autostart_enabled;
-                let label = if cfg!(target_os = "linux") {
-                    "Start ColdSteel at login (minimized to tray)"
-                } else {
-                    "Start ColdSteel at login"
-                };
+                let label = "Start ColdSteel at login (minimized to tray)";
                 if ui.checkbox(&mut autostart, label).changed() {
                     match crate::desktop::set_autostart(autostart) {
                         Ok(()) => {
@@ -6347,6 +5485,8 @@ impl Gui {
             });
             ui.add_space(12.0);
         }
+        self.web_panel_card(ui);
+        ui.add_space(12.0);
         card(ui, |ui| {
             card_header(ui, "GAMESENSE OLED EVENTS", |ui| {
                 match (&self.gamesense_handle, &self.gamesense_error) {
@@ -6445,6 +5585,177 @@ impl Gui {
                 RichText::new(
                     "Game clients POST GameSense JSON to the loopback port above. Events render on the base-station OLED; the SteelSeries UI returns after 30 seconds idle.",
                 )
+                .size(11.5)
+                .color(TEXT_MUTED),
+            );
+        });
+    }
+
+    /// Match the web panel server to the saved setting.
+    fn restart_web_panel(&mut self) {
+        // Stop the old server first so the same port can be reused.
+        self.web_panel = None;
+        self.web_panel_error = None;
+        if self.web_access.is_none() {
+            match Access::open(crate::config::config_dir().join("web-devices.json")) {
+                Ok(access) => self.web_access = Some(Arc::new(access)),
+                Err(e) => {
+                    self.web_panel_error = Some(e);
+                    return;
+                }
+            }
+        }
+        if self.desktop_cfg.web_panel_enabled {
+            let access = self.web_access.clone().filter(|_| self.desktop_cfg.web_panel_lan);
+            match crate::web::WebPanel::spawn(self.desktop_cfg.web_panel_port, access) {
+                Ok(panel) => self.web_panel = Some(panel),
+                Err(e) => self.web_panel_error = Some(e),
+            }
+        }
+    }
+
+    /// Pairing and the list of paired devices.
+    fn web_devices(&mut self, ui: &mut egui::Ui) {
+        let Some(access) = self.web_access.clone() else {
+            return;
+        };
+        let muted = |text: String| RichText::new(text).size(11.5).color(TEXT_MUTED);
+        if self.web_panel.is_some() && self.desktop_cfg.web_panel_lan {
+            let port = self.desktop_cfg.web_panel_port;
+            ui.add_space(8.0);
+            ui.label(muted(match crate::web::lan_address() {
+                Some(ip) => format!("On your phone or tablet, open http://{ip}:{port}/"),
+                None => "This computer has no local network address right now.".into(),
+            }));
+            ui.add_space(8.0);
+            if let Some((code, left)) = access.pairing() {
+                ui.label(
+                    RichText::new(format!("{} {}", &code[..3], &code[3..]))
+                        .monospace()
+                        .size(30.0)
+                        .color(TEXT_PRIMARY),
+                );
+                let left = left.as_secs();
+                ui.label(muted(format!(
+                    "Pairs one device. Expires in {}:{:02}.",
+                    left / 60,
+                    left % 60
+                )));
+                ui.add_space(6.0);
+                if button_sized(ui, "Cancel", BtnKind::Secondary, 80.0, 28.0).clicked() {
+                    access.cancel_pairing();
+                }
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+            } else if button_sized(ui, "Pair a device", BtnKind::Primary, 120.0, 28.0).clicked() {
+                if let Err(e) = access.start_pairing() {
+                    self.message = e;
+                }
+            }
+        }
+        let devices = access.devices();
+        if devices.is_empty() {
+            return;
+        }
+        ui.add_space(12.0);
+        ui.label(RichText::new("Paired devices").size(12.0).strong().color(TEXT_PRIMARY));
+        let mut remove = None;
+        for device in &devices {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&device.name).size(13.0).color(TEXT_PRIMARY));
+                    ui.label(muted(format!("Last opened {}", time_ago(device.seen_ms))));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if button_sized(ui, "Remove", BtnKind::Danger, 80.0, 28.0).clicked() {
+                        remove = Some((Some(device.id.as_str()), format!("Removed {}", device.name)));
+                    }
+                });
+            });
+        }
+        if devices.len() > 1 {
+            ui.add_space(8.0);
+            if button_sized(ui, "Remove all devices", BtnKind::Danger, 150.0, 28.0).clicked() {
+                remove = Some((None, "Removed all paired devices".into()));
+            }
+        }
+        if let Some((id, done)) = remove {
+            self.message = match access.remove(id) {
+                Ok(()) => done,
+                Err(e) => format!("Removed until ColdSteel restarts; could not save: {e}"),
+            };
+        }
+    }
+
+    fn web_panel_card(&mut self, ui: &mut egui::Ui) {
+        card(ui, |ui| {
+            card_header(ui, "WEB PANEL", |ui| {
+                match (&self.web_panel, &self.web_panel_error) {
+                    (Some(_), _) => status_pill(ui, "Running", GOOD),
+                    (None, Some(_)) => status_pill(ui, "Error", BAD),
+                    (None, None) => status_pill(ui, "Off", TEXT_MUTED),
+                }
+            });
+            ui.add_space(10.0);
+            let mut changed = ui
+                .checkbox(&mut self.desktop_cfg.web_panel_enabled, "Enable the web panel")
+                .changed();
+            ui.add_space(4.0);
+            changed |= ui
+                .add_enabled(
+                    self.desktop_cfg.web_panel_enabled,
+                    egui::Checkbox::new(
+                        &mut self.desktop_cfg.web_panel_lan,
+                        "Allow paired phones and tablets on this network",
+                    ),
+                )
+                .changed();
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new("Port").size(12.0).color(TEXT_MUTED));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.web_panel_port_text).desired_width(72.0),
+                );
+                if button_sized(ui, "Apply", BtnKind::Secondary, 72.0, 28.0).clicked() {
+                    match self.web_panel_port_text.trim().parse::<u16>() {
+                        Ok(port) if port > 0 => {
+                            self.desktop_cfg.web_panel_port = port;
+                            changed = true;
+                        }
+                        _ => self.message = "Port must be between 1 and 65535".into(),
+                    }
+                }
+                if let Some(panel) = &self.web_panel {
+                    if button_sized(ui, "Open in browser", BtnKind::Primary, 132.0, 28.0).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(panel.url()));
+                    }
+                }
+            });
+            if changed {
+                self.restart_web_panel();
+                if let Err(e) = crate::desktop::save_config(&self.desktop_cfg) {
+                    self.message = e;
+                }
+            }
+            ui.add_space(8.0);
+            let (text, color) = match (&self.web_panel, &self.web_panel_error) {
+                (Some(panel), _) => (format!("Running at {}", panel.url()), GOOD),
+                (None, Some(error)) => (error.clone(), BAD),
+                (None, None) => (
+                    "Touch-friendly headset, mixer and profile controls in your browser.".into(),
+                    TEXT_MUTED,
+                ),
+            };
+            ui.label(RichText::new(text).size(11.5).color(color));
+            self.web_devices(ui);
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(if self.desktop_cfg.web_panel_lan {
+                    "Runs while ColdSteel is open, including in the tray. Paired devices stay paired until you remove them. The connection is not encrypted, so use this only on a network you trust. If a device cannot connect, allow ColdSteel through this computer's firewall."
+                } else {
+                    "Runs while ColdSteel is open, including in the tray. Only this computer can open it."
+                })
                 .size(11.5)
                 .color(TEXT_MUTED),
             );
@@ -6729,7 +6040,7 @@ impl Gui {
             #[cfg(not(target_os = "linux"))]
             {
                 ui.label(
-                    RichText::new("PipeWire audio mixing is only available on Linux.")
+                    RichText::new("The mixer runs while ColdSteel is open, including in the tray.")
                         .size(12.0)
                         .color(TEXT_MUTED),
                 );
@@ -6907,66 +6218,63 @@ fn draw_nav_icon(
     }
 }
 
-fn nav_row(ui: &mut egui::Ui, label: &str, icon: NavIcon, active: bool) -> egui::Response {
-    let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 40.0), egui::Sense::click());
-    let hovered = response.hovered();
-    if ui.is_rect_visible(rect) {
-        let bg = if active {
-            ACCENT_TINT
-        } else if hovered {
-            BG_ELEVATED
-        } else {
-            Color32::TRANSPARENT
-        };
-        let painter = ui.painter();
-        if bg != Color32::TRANSPARENT {
-            painter.rect_filled(rect, 10.0, bg);
-        }
-        if active {
-            painter.rect_stroke(
-                rect,
-                10.0,
-                egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.65)),
-                egui::StrokeKind::Inside,
-            );
-            let bar = egui::Rect::from_min_size(
-                egui::pos2(rect.left() + 2.0, rect.center().y - 10.0),
-                egui::vec2(3.0, 20.0),
-            );
-            painter.rect_filled(bar, 1.5, ACCENT);
-        }
-        let ink = if active {
-            ACCENT
-        } else if hovered {
-            TEXT_PRIMARY
-        } else {
-            TEXT_MUTED
-        };
-        let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + 28.0, rect.center().y),
-            egui::vec2(18.0, 18.0),
+/// Clickable navigation row background with its active marker; the caller paints the content.
+fn nav_background(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    bar_h: f32,
+    active: bool,
+) -> (egui::Rect, egui::Response) {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let painter = ui.painter();
+    if active {
+        painter.rect_filled(rect, 10.0, ACCENT_TINT);
+        painter.rect_stroke(
+            rect,
+            10.0,
+            egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.65)),
+            egui::StrokeKind::Inside,
         );
-        let icon_bg = if active {
-            ACCENT_TINT
-        } else if hovered {
-            BG_ELEVATED
-        } else {
-            BG_SIDEBAR
-        };
-        draw_nav_icon(painter, icon_rect, icon, ink, icon_bg);
-        let text_color = if active || hovered { TEXT_PRIMARY } else { TEXT_MUTED };
-        painter.text(
-            egui::pos2(rect.left() + 48.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            label,
-            egui::FontId::proportional(13.0),
-            text_color,
+        let bar = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 2.0, rect.center().y - bar_h / 2.0),
+            egui::vec2(3.0, bar_h),
         );
+        painter.rect_filled(bar, 1.5, ACCENT);
+    } else if response.hovered() {
+        painter.rect_filled(rect, 10.0, BG_ELEVATED);
     }
-    if hovered {
+    if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    (rect, response)
+}
+
+fn nav_label(ui: &egui::Ui, rect: egui::Rect, x: f32, label: &str, bright: bool) {
+    ui.painter().text(
+        egui::pos2(rect.left() + x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        if bright { TEXT_PRIMARY } else { TEXT_MUTED },
+    );
+}
+
+fn nav_row(ui: &mut egui::Ui, label: &str, icon: NavIcon, active: bool) -> egui::Response {
+    let size = egui::vec2(ui.available_width(), 40.0);
+    let (rect, response) = nav_background(ui, size, 20.0, active);
+    let (ink, icon_bg) = if active {
+        (ACCENT, ACCENT_TINT)
+    } else if response.hovered() {
+        (TEXT_PRIMARY, BG_ELEVATED)
+    } else {
+        (TEXT_MUTED, BG_SIDEBAR)
+    };
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 28.0, rect.center().y),
+        egui::vec2(18.0, 18.0),
+    );
+    draw_nav_icon(ui.painter(), icon_rect, icon, ink, icon_bg);
+    nav_label(ui, rect, 48.0, label, active || response.hovered());
     response
 }
 
@@ -7470,49 +6778,8 @@ fn filter_chip(ui: &mut egui::Ui, label: &str, selected: bool, color: Color32) -
 }
 
 fn sub_nav_item(ui: &mut egui::Ui, label: &str, active: bool, width: f32) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::click());
-    let hovered = response.hovered();
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let bg = if active {
-            ACCENT_TINT
-        } else if hovered {
-            BG_ELEVATED
-        } else {
-            Color32::TRANSPARENT
-        };
-        if bg != Color32::TRANSPARENT {
-            painter.rect_filled(rect, 10.0, bg);
-        }
-        if active {
-            painter.rect_stroke(
-                rect,
-                10.0,
-                egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.65)),
-                egui::StrokeKind::Inside,
-            );
-            let bar = egui::Rect::from_min_size(
-                egui::pos2(rect.left() + 2.0, rect.center().y - 9.0),
-                egui::vec2(3.0, 18.0),
-            );
-            painter.rect_filled(bar, 1.5, ACCENT);
-        }
-        let color = if active || hovered {
-            TEXT_PRIMARY
-        } else {
-            TEXT_MUTED
-        };
-        painter.text(
-            egui::pos2(rect.left() + 16.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            label,
-            egui::FontId::proportional(13.0),
-            color,
-        );
-    }
-    if hovered {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
+    let (rect, response) = nav_background(ui, egui::vec2(width, 36.0), 18.0, active);
+    nav_label(ui, rect, 16.0, label, active || response.hovered());
     response
 }
 
@@ -8155,6 +7422,90 @@ fn slider_field(
     .inner
 }
 
+/// Bass, voice and treble; true when a change should be applied.
+fn tone_sliders(ui: &mut egui::Ui, fx: &mut ChannelFx, color: Color32) -> bool {
+    let col_w = ((ui.available_width() - 28.0) / 3.0).floor().max(100.0);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        for (label, value) in
+            [("Bass", &mut fx.bass), ("Voice", &mut fx.voice), ("Treble", &mut fx.treble)]
+        {
+            let response = slider_field(
+                ui, label, value, -12.0, 12.0, false, 0.5, 1, " dB", col_w, color,
+            );
+            changed |= slider_released(&response);
+        }
+    });
+    changed
+}
+
+/// Filter chips and the selected filter's controls; true when a change should be applied.
+fn filter_editor(
+    ui: &mut egui::Ui,
+    fx: &mut ChannelFx,
+    selected: &mut usize,
+    color: Color32,
+    combo_salt: &str,
+    gap: f32,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        for (i, filter) in fx.filters.iter().enumerate() {
+            let label = if filter.enabled {
+                format!("{}  {:.0} Hz", i + 1, filter.freq)
+            } else {
+                format!("{}  off", i + 1)
+            };
+            if filter_chip(ui, &label, *selected == i, color).clicked() {
+                *selected = i;
+            }
+        }
+    });
+    ui.add_space(gap);
+    let Some(filter) = fx.filters.get_mut(*selected) else {
+        return false;
+    };
+    ui.horizontal(|ui| {
+        changed |= ui.checkbox(&mut filter.enabled, "Enabled").changed();
+        egui::ComboBox::from_id_salt(combo_salt)
+            .selected_text(filter.kind.label())
+            .width(150.0)
+            .truncate()
+            .show_ui(ui, |ui| {
+                for kind in [
+                    FilterType::Peaking,
+                    FilterType::LowShelf,
+                    FilterType::HighShelf,
+                    FilterType::LowPass,
+                    FilterType::HighPass,
+                    FilterType::Notch,
+                ] {
+                    changed |= ui
+                        .selectable_value(&mut filter.kind, kind, kind.label())
+                        .changed();
+                }
+            });
+    });
+    ui.add_space(8.0);
+    let col_w = ((ui.available_width() - 28.0) / 3.0).floor().max(100.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        for (label, value, min, max, logarithmic, decimals, suffix) in [
+            ("Frequency", &mut filter.freq, 20.0, 20000.0, true, 0, " Hz"),
+            ("Gain", &mut filter.gain, -12.0, 12.0, false, 1, " dB"),
+            ("Q", &mut filter.q, 0.5, 10.0, false, 2, ""),
+        ] {
+            let response = slider_field(
+                ui, label, value, min, max, logarithmic, 0.0, decimals, suffix, col_w, color,
+            );
+            changed |= slider_released(&response);
+        }
+    });
+    changed
+}
+
 fn engine_row<R>(
     ui: &mut egui::Ui,
     label: &str,
@@ -8211,6 +7562,37 @@ fn engine_slider_row(
         response
     })
     .inner
+}
+
+fn time_ago(then_ms: u64) -> String {
+    let minutes = mixer::now_ms().saturating_sub(then_ms) / 60_000;
+    match minutes {
+        0 => "just now".into(),
+        1..=59 => format!("{minutes} min ago"),
+        60..=1439 => format!("{} h ago", minutes / 60),
+        1440..=2879 => "1 day ago".into(),
+        _ => format!("{} days ago", minutes / 1440),
+    }
+}
+
+/// Whole-number headset slider; sets `editing` while dragged and returns true on release.
+fn engine_slider(
+    ui: &mut egui::Ui,
+    label: &str,
+    value_text: &str,
+    value: &mut u8,
+    range: std::ops::RangeInclusive<f64>,
+    editing: &mut bool,
+) -> bool {
+    let response = engine_slider_row(ui, label, value_text, |ui, width| {
+        let mut current = *value as f64;
+        let response = h_slider(ui, &mut current, range.clone(), 1.0, false, width, ACCENT);
+        *value = current.round().clamp(*range.start(), *range.end()) as u8;
+        response
+    });
+    let released = slider_released(&response);
+    *editing = (*editing || response.dragged()) && !released;
+    released
 }
 
 fn config_row(

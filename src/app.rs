@@ -202,17 +202,6 @@ impl App {
 
     pub fn mixer_snapshot(&self) -> MixerSnapshot {
         let state = load_mixer_state(&self.state_path);
-        #[cfg(not(target_os = "linux"))]
-        {
-            return MixerSnapshot {
-                available: false,
-                error: Some("The PipeWire audio mixer is only available on Linux.".into()),
-                state,
-                info: None,
-                sinks: Vec::new(),
-            };
-        }
-        #[cfg(target_os = "linux")]
         match mixer::check_state() {
             Ok(info) => MixerSnapshot {
                 available: true,
@@ -240,18 +229,6 @@ impl App {
         }
     }
 
-    /// Current ANC mode if the base station answers; used when saving a profile.
-    pub fn current_noise_control(&mut self) -> Option<String> {
-        if let Some(snapshot) = self.cached_device_snapshot() {
-            return snapshot
-                .status
-                .map(|status| NOISE_MODES[status.noise_control as usize].to_string());
-        }
-        self.with_device(|d| d.status(500))
-            .ok()
-            .map(|status| NOISE_MODES[status.noise_control as usize].to_string())
-    }
-
     // ------------------------------------------------------ mixer edits
 
     fn validate_sink(sink: &str) -> Result<(), AppError> {
@@ -263,7 +240,7 @@ impl App {
         let available = mixer::selectable_sinks().map_err(AppError::Unavailable)?;
         if available.is_empty() {
             return Err(AppError::Unavailable(
-                "pactl found no output sinks; is PipeWire running?".into(),
+                mixer::NO_OUTPUTS.into(),
             ));
         }
         if !available.iter().any(|s| s == sink) {
@@ -296,6 +273,12 @@ impl App {
     pub fn set_default_channel(&self, channel: &str) -> Result<(), AppError> {
         if !CHANNELS.contains(&channel) {
             return Err(AppError::InvalidInput("unknown mixer channel".into()));
+        }
+        if cfg!(not(target_os = "linux")) {
+            return Err(AppError::Unavailable(
+                "a default channel needs the PipeWire mixer; assign apps to channels instead"
+                    .into(),
+            ));
         }
         mixer::set_default_sink(&mixer::sink_name(channel)).map_err(AppError::Unavailable)
     }
@@ -362,7 +345,15 @@ impl App {
         if !CHANNELS.contains(&channel) {
             return Err(AppError::InvalidInput(format!("unknown channel: {channel}")));
         }
-        mixer::move_stream(index, &mixer::sink_name(channel)).map_err(AppError::Unavailable)
+        #[cfg(target_os = "linux")]
+        return crate::native::move_stream(index, &mixer::sink_name(channel))
+            .map_err(AppError::Unavailable);
+        // The saved app route is the whole assignment; the daemon applies it.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = index;
+            Ok(())
+        }
     }
 
     pub fn set_mic_noise_suppression(&self, enabled: bool) -> Result<MixerState, AppError> {
@@ -381,6 +372,13 @@ impl App {
             ));
         }
         mixer::set_default_source(source).map_err(AppError::Unavailable)
+    }
+
+    /// The output the mixer plays into.
+    pub fn output_sink(&self) -> Option<String> {
+        load_mixer_state(&self.state_path)
+            .target
+            .or_else(|| mixer::detect_output_sink().ok().flatten())
     }
 
     pub fn set_sink_volume(&self, sink: &str, percent: u8) -> Result<(), AppError> {
@@ -515,6 +513,7 @@ impl Default for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsutil::TempDir;
     use crate::protocol::{Battery, SpareBattery};
 
     fn sample_cache() -> mixer::DeviceCache {
@@ -597,37 +596,6 @@ mod tests {
         assert!(!snap.connected);
         assert!(snap.status.is_none());
         assert_eq!(snap.error.as_deref(), Some("device unplugged"));
-    }
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "coldsteel-app-{}-{}-{}",
-                std::process::id(),
-                name,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl std::ops::Deref for TempDir {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
     }
 
     fn temp_dir(name: &str) -> TempDir {
