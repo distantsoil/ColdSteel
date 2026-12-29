@@ -224,7 +224,7 @@ enum ProfileCommand {
         /// Include EQ preset (0..18)
         #[arg(long)]
         eq_preset: Option<u8>,
-        /// Include ten custom EQ bands in dB (-10..+10)
+        /// Include ten EQ bands in dB (-10..+10); selects Custom (preset 4)
         #[arg(long, num_args = 10, allow_hyphen_values = true, value_name = "DB")]
         eq_bands: Option<Vec<f64>>,
         /// Overwrite an existing profile with the same name
@@ -454,18 +454,20 @@ fn print_mixer_summary(info: &CheckState) {
         info.default_sink.as_deref().unwrap_or("(unknown)")
     );
     println!(
-        "Output volume:  {}",
+        "Output volume:  {}{}",
         info.target_volume
             .map(|v| format!("{v}%"))
-            .unwrap_or_else(|| "(unknown)".into())
+            .unwrap_or_else(|| "(unknown)".into()),
+        if info.target_muted == Some(true) { " (muted)" } else { "" }
     );
     for channel in CHANNELS {
         let level = info.state.channels.get(channel).unwrap_or_default();
         let running = info.sinks.get(channel).copied().unwrap_or(false);
         println!(
-            "  {channel:5} {level:3}%  {} ({})",
+            "  {channel:5} {level:3}%  {} ({}){}",
             mixer::sink_name(channel),
-            if running { "running" } else { "absent" }
+            if running { "running" } else { "absent" },
+            if info.state.muted_channels.contains(channel) { " (muted)" } else { "" }
         );
     }
     println!(

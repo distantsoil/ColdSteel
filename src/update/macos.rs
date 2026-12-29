@@ -6,8 +6,7 @@ use std::process::{Command, Output};
 
 pub(super) fn install(dmg: &Path, installed: &Path, version: &str) -> Result<(), String> {
     let parent = installed.parent().ok_or("missing application directory")?;
-    let work = tempfile::tempdir_in(parent)
-        .map_err(|e| format!("cannot stage update in {}: {e}", parent.display()))?;
+    let work = super::stage_dir(parent)?;
     let mount = work.path().join("image");
     std::fs::create_dir(&mount).map_err(|e| format!("create mount point: {e}"))?;
     let staged = work.path().join("ColdSteel.app");
@@ -82,6 +81,7 @@ fn exchange(staged: &Path, installed: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{install_target, lock_update};
     use super::*;
     use crate::fsutil::TempDir;
     use std::fs;
@@ -93,11 +93,15 @@ mod tests {
         let staged = dir.join("staged.app");
         fs::create_dir(&installed).unwrap();
         fs::write(installed.join("old"), "old").unwrap();
+        let exe = installed.join("Contents/MacOS/coldsteel");
+        let _lock = lock_update(install_target(&exe)).unwrap();
         assert!(exchange(&staged, &installed).is_err());
         assert!(installed.join("old").exists());
         fs::create_dir(&staged).unwrap();
         fs::write(staged.join("new"), "new").unwrap();
         exchange(&staged, &installed).unwrap();
+        let err = lock_update(install_target(&exe)).unwrap_err();
+        assert!(err.contains("already in progress"), "{err}");
         assert!(installed.join("new").exists());
         assert!(!installed.join("old").exists());
         assert!(staged.join("old").exists());

@@ -55,6 +55,7 @@ Filename: "{app}\coldsteel.exe"; Description: "{cm:LaunchProgram,ColdSteel}"; Fl
 ; Left behind by the self-updater. Settings in {userappdata}\coldsteel are kept.
 Type: files; Name: "{app}\.coldsteel.exe.old"
 Type: files; Name: "{app}\.coldsteel.exe.new"
+Type: files; Name: "{app}\.coldsteel.exe.update.lock"
 
 [Code]
 procedure StopApp;

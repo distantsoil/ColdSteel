@@ -22,6 +22,7 @@ use objc2_core_audio_types::{
 use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFRetained, CFString, CFType};
 use objc2_foundation::{NSArray, NSNumber, NSString};
 
+use super::Endpoint;
 use crate::mixer::StreamInfo;
 
 type Address = AudioObjectPropertyAddress;
@@ -200,8 +201,36 @@ fn volume_controls(device: AudioObjectID, scope: u32) -> Vec<Address> {
         .unwrap_or_default()
 }
 
+impl Endpoint {
+    fn scope(self) -> u32 {
+        match self {
+            Self::Output => OUTPUT,
+            Self::Mic => INPUT,
+        }
+    }
+
+    pub(crate) fn levels(self, name: &str) -> (Option<u8>, Option<bool>) {
+        let scope = self.scope();
+        let Ok(device) = find_device(name, scope) else { return (None, None) };
+        let mute = address(kAudioDevicePropertyMute, scope);
+        let muted = settable(device, mute)
+            .then(|| get::<u32>(device, mute).ok().map(|flag| flag != 0))
+            .flatten();
+        (device_volume(device, scope), muted)
+    }
+
+    pub(crate) fn set_mute(self, name: &str, muted: bool) -> Result<(), String> {
+        let scope = self.scope();
+        let device = find_device(name, scope)?;
+        set(device, address(kAudioDevicePropertyMute, scope), &[u32::from(muted)])
+    }
+}
+
 fn get_volume(name: &str, scope: u32) -> Option<u8> {
-    let device = find_device(name, scope).ok()?;
+    device_volume(find_device(name, scope).ok()?, scope)
+}
+
+fn device_volume(device: AudioObjectID, scope: u32) -> Option<u8> {
     let volume: f32 = get(device, *volume_controls(device, scope).first()?).ok()?;
     Some((volume.clamp(0.0, 1.0) * 100.0).round() as u8)
 }

@@ -6,6 +6,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
+use super::Endpoint;
 use crate::mixer::{
     is_coldsteel_sink, is_monitor_source, parse_pactl_percent, parse_playback_streams, StreamInfo,
 };
@@ -68,6 +69,35 @@ pub fn get_default_sink() -> Option<String> {
 
 pub fn set_default_sink(name: &str) -> Result<(), String> {
     run_ok(&["pactl", "set-default-sink", name]).map(|_| ())
+}
+
+impl Endpoint {
+    pub(crate) fn levels(self, name: &str) -> (Option<u8>, Option<bool>) {
+        let (volume, command) = match self {
+            Self::Output => (get_sink_volume(name), "get-sink-mute"),
+            Self::Mic => (get_source_volume(name), "get-source-mute"),
+        };
+        let muted = Command::new("pactl")
+            .env("LC_ALL", "C")
+            .args([command, name])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| match out.stdout.trim_ascii() {
+                b"Mute: yes" => Some(true),
+                b"Mute: no" => Some(false),
+                _ => None,
+            });
+        (volume, muted)
+    }
+
+    pub(crate) fn set_mute(self, name: &str, muted: bool) -> Result<(), String> {
+        let command = match self {
+            Self::Output => "set-sink-mute",
+            Self::Mic => "set-source-mute",
+        };
+        run_ok(&["pactl", command, name, if muted { "1" } else { "0" }]).map(|_| ())
+    }
 }
 
 /// Set the selected hardware sink volume (used when the dial is in volume mode).

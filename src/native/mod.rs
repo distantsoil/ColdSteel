@@ -13,3 +13,9 @@ mod imp;
 mod imp;
 
 pub use imp::*;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Endpoint {
+    Output,
+    Mic,
+}

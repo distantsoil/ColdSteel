@@ -3,22 +3,24 @@
 
 use std::env;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::config_dir;
-use crate::fsutil::{find_in_path, home_dir, now_ms, write_atomic};
+#[cfg(any(target_os = "linux", test))]
+use crate::fsutil::now_ms;
+use crate::fsutil::{find_in_path, home_dir, lock_file, read_for_update, write_atomic};
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 const DEFAULT_SECONDS: u32 = 30;
 const DEFAULT_POST_SECONDS: u32 = 5;
 const DEFAULT_FPS: u32 = 60;
-/// Extra time past the post-roll delay for the detached save command (8s timeout + slack).
-const PENDING_MARKER_GRACE_MS: u64 = 12_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -52,12 +54,34 @@ impl ReplayConfig {
     }
 
     pub fn output_dir(&self) -> PathBuf {
-        if let Some(dir) = &self.dir {
-            if !dir.is_empty() {
-                return PathBuf::from(dir);
-            }
+        self.clip_dir()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| videos_dir().join("ColdSteel"))
+    }
+
+    fn clip_dir(&self) -> Result<Option<PathBuf>, String> {
+        let Some(dir) = self.dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        if dir.contains('\0') {
+            return Err("replay directory contains a NUL character".into());
         }
-        videos_dir().join("ColdSteel")
+        let path = Path::new(dir);
+        let expanded;
+        let path = if let Ok(rest) = path.strip_prefix("~") {
+            expanded = home_dir()
+                .ok_or("cannot expand ~ without a home directory")?
+                .join(rest);
+            expanded.as_path()
+        } else if dir.starts_with('~') {
+            return Err(format!("unsupported replay directory: {dir:?}"));
+        } else {
+            path
+        };
+        std::path::absolute(path)
+            .map(Some)
+            .map_err(|e| format!("resolve replay directory {dir:?}: {e}"))
     }
 }
 
@@ -79,33 +103,47 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn load_config() -> ReplayConfig {
-    let mut cfg: ReplayConfig = fs::read_to_string(config_path())
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    read_config(&config_path()).unwrap_or_default()
+}
+
+fn read_config(path: &Path) -> Result<ReplayConfig, String> {
+    let Some(bytes) = read_for_update(path)? else {
+        return Ok(ReplayConfig::default());
+    };
+    let mut cfg: ReplayConfig = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
     cfg.clamp();
-    cfg
+    Ok(cfg)
 }
 
 pub fn save_config(cfg: &ReplayConfig) -> Result<(), String> {
+    let _lock = ReplayLock::acquire()?;
     save_config_at(&config_path(), cfg)
 }
 
 fn save_config_at(path: &Path, cfg: &ReplayConfig) -> Result<(), String> {
     let mut cfg = cfg.clone();
     cfg.clamp();
+    cfg.dir = cfg
+        .clip_dir()?
+        .map(|path| path.into_os_string().into_string())
+        .transpose()
+        .map_err(|_| "replay directory is not valid UTF-8")?;
     let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
     write_atomic(path, text.as_bytes())
 }
 
 pub fn status() -> ReplayStatus {
-    cleanup_stale_pending_marker();
+    // Read-only: a GUI refresh must not race a writer by deleting stale files.
     let cfg = load_config();
     let backend = backend_name();
-    let running = recorder_pid().is_some();
-    let ready = running && ipc_path().exists();
+    let sock = ipc_path();
+    let state = running_at(&config_dir(), &sock);
+    let running = matches!(state, Ok(true));
+    let ready = running && sock.exists();
+    let available = backend.is_some();
     ReplayStatus {
-        available: backend.is_some(),
+        available,
         running,
         ready,
         enabled: cfg.enabled,
@@ -113,7 +151,9 @@ pub fn status() -> ReplayStatus {
         post_seconds: cfg.post_seconds,
         dir: cfg.output_dir(),
         backend: backend.unwrap_or_else(|| "none".into()),
-        error: if backend_name().is_none() {
+        error: if let Err(error) = state {
+            Some(error)
+        } else if !available {
             Some("install gpu-screen-recorder to use instant replay".into())
         } else if running && !ready {
             Some("Approve the screen capture prompt to start replay".into())
@@ -124,28 +164,15 @@ pub fn status() -> ReplayStatus {
 }
 
 pub fn set_enabled(on: bool) -> Result<ReplayStatus, String> {
-    let mut cfg = load_config();
-    if on {
-        start()?;
-        cfg.enabled = true;
-        if let Err(e) = save_config(&cfg) {
-            let _ = stop();
-            return Err(e);
-        }
-    } else {
-        cfg.enabled = false;
-        save_config(&cfg)?;
-        stop()?;
-    }
+    let replay = ReplayLock::acquire()?;
+    replay.set_enabled(on)?;
     Ok(status())
 }
 
 pub fn toggle() -> Result<ReplayStatus, String> {
-    if recorder_pid().is_some() {
-        set_enabled(false)
-    } else {
-        set_enabled(true)
-    }
+    let replay = ReplayLock::acquire()?;
+    replay.set_enabled(!running_at(&replay.dir, &replay.sock)?)?;
+    Ok(status())
 }
 
 fn apply_config(
@@ -187,13 +214,8 @@ pub fn configure(
     audio: Option<bool>,
     dir: Option<String>,
 ) -> Result<ReplayStatus, String> {
-    let cfg = apply_config(load_config(), seconds, post_seconds, fps, audio, dir);
-    save_config(&cfg)?;
-    cleanup_stale_pending_marker();
-    if recorder_pid().is_some() {
-        stop()?;
-        start()?;
-    }
+    let replay = ReplayLock::acquire()?;
+    replay.configure(seconds, post_seconds, fps, audio, dir)?;
     Ok(status())
 }
 
@@ -202,340 +224,234 @@ pub fn configure(
 /// desktop shortcuts and the replay buffer keep working; stop it explicitly
 /// with [`stop`] / `coldsteel replay off`.
 pub fn start() -> Result<(), String> {
-    if recorder_pid().is_some() && ipc_path().exists() {
-        return Ok(());
-    }
-    if recorder_pid().is_some() {
-        stop()?;
-    }
-    let backend = backend_name().ok_or_else(|| {
-        "gpu-screen-recorder is not installed. On Arch: sudo pacman -S gpu-screen-recorder".to_string()
-    })?;
-    let mut cfg = load_config();
-    cfg.clamp();
-    let dir = cfg.output_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let log_path = config_dir().join("replay.log");
-    if let Some(parent) = log_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let log = fs::File::create(&log_path).map_err(|e| format!("create {}: {e}", log_path.display()))?;
-    let sock = ipc_path();
-    let _ = fs::remove_file(&sock);
-    let mut last_error = String::new();
-    for capture in capture_targets(&backend) {
-        match spawn_recorder(&backend, &cfg, &dir, &sock, capture, &log) {
-            Ok(pid) => {
-                let pid_i32 = pid as i32;
-                if *capture == "portal" {
-                    // Wait briefly for the portal request to launch without blocking on approval.
-                    let deadline = std::time::Instant::now() + Duration::from_millis(400);
-                    while std::time::Instant::now() < deadline {
-                        if !process_alive(pid_i32) || sock.exists() {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(25));
-                    }
-                    if process_alive(pid_i32) {
-                        fs::write(pid_path(), pid.to_string())
-                            .map_err(|e| format!("write replay pid: {e}"))?;
-                        return Ok(());
-                    }
-                    last_error = "portal capture did not start".into();
-                    continue;
-                }
-                fs::write(pid_path(), pid.to_string())
-                    .map_err(|e| format!("write replay pid: {e}"))?;
-                if wait_until_ready(pid_i32, &sock, Duration::from_secs(3)) {
-                    return Ok(());
-                }
-                kill_pid(pid_i32);
-                let _ = fs::remove_file(pid_path());
-                let _ = fs::remove_file(&sock);
-                last_error = format!("{backend} did not become ready with -w {capture}");
-            }
-            Err(e) => last_error = e,
-        }
-    }
-    Err(if last_error.is_empty() {
-        "could not start instant replay".into()
-    } else {
-        last_error
-    })
+    ReplayLock::acquire()?.start()
 }
 
 pub fn stop() -> Result<(), String> {
-    #[cfg(unix)]
+    ReplayLock::acquire()?.stop()
+}
+
+#[cfg(target_os = "linux")]
+pub fn save() -> Result<String, String> {
+    // A detached CLI helper waits *outside* the lock, so off can cancel it.
+    let helper = linux::wait_for_post_roll()?;
+    let replay = ReplayLock::acquire()?;
+    linux::save_locked(&replay, helper)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn save() -> Result<String, String> {
+    Err("instant replay requires Linux".into())
+}
+
+fn running_at(dir: &Path, sock: &Path) -> Result<bool, String> {
+    #[cfg(target_os = "linux")]
     {
-        let marker = pending_marker_path();
-        if let Ok(bytes) = fs::read(&marker) {
-            if let Ok(pending) = serde_json::from_slice::<PendingMarker>(&bytes) {
-                // Delayed helpers run as their own process group; cancel the
-                // whole group so a stale helper cannot SIGUSR1 a recycled PID.
-                if pending.owner_pid > 1
-                    && pending.owner_pid <= i32::MAX as u32
-                    && marker_owner_alive(pending.owner_pid)
-                {
-                    unsafe {
-                        libc::kill(-(pending.owner_pid as i32), libc::SIGTERM);
-                    }
-                }
-            }
+        Ok(linux::recorder(dir, sock)?.is_some())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dir, sock);
+        Ok(false)
+    }
+}
+
+/// One lock spans each complete read/modify/write and recorder transition,
+/// including CLI requests, GUI requests and the post-roll trigger.
+struct ReplayLock {
+    _lock: fs::File,
+    dir: PathBuf,
+    sock: PathBuf,
+}
+
+impl ReplayLock {
+    fn acquire() -> Result<Self, String> {
+        Self::at(config_dir(), ipc_path())
+    }
+
+    fn at(dir: PathBuf, sock: PathBuf) -> Result<Self, String> {
+        Ok(Self {
+            _lock: lock_file(&dir.join("replay.lock"))?,
+            dir,
+            sock,
+        })
+    }
+
+    fn set_enabled(&self, on: bool) -> Result<(), String> {
+        let path = self.dir.join("replay.json");
+        let persist = || {
+            let mut cfg = read_config(&path)?;
+            cfg.enabled = on;
+            save_config_at(&path, &cfg)
+        };
+        if !on {
+            return combine(self.stop(), persist());
         }
-        let _ = fs::remove_file(&marker);
+        self.start()?;
+        if let Err(error) = persist() {
+            return combine(Err(error), self.stop());
+        }
+        Ok(())
     }
-    if let Some(pid) = recorder_pid() {
-        kill_pid(pid);
+
+    fn configure(
+        &self,
+        seconds: Option<u32>,
+        post_seconds: Option<u32>,
+        fps: Option<u32>,
+        audio: Option<bool>,
+        dir: Option<String>,
+    ) -> Result<(), String> {
+        let path = self.dir.join("replay.json");
+        let cfg = apply_config(read_config(&path)?, seconds, post_seconds, fps, audio, dir);
+        save_config_at(&path, &cfg)?;
+        if running_at(&self.dir, &self.sock)? {
+            self.stop()?;
+            self.start()?;
+        }
+        Ok(())
     }
-    let _ = fs::remove_file(pid_path());
-    let _ = fs::remove_file(ipc_path());
+
+    fn start(&self) -> Result<(), String> {
+        if !cfg!(target_os = "linux") {
+            return Err("instant replay requires Linux".into());
+        }
+        if running_at(&self.dir, &self.sock)? {
+            // A portal request awaiting permission is already a running start.
+            return Ok(());
+        }
+        let backend = backend_name().ok_or_else(|| {
+            "gpu-screen-recorder is not installed. On Arch: sudo pacman -S gpu-screen-recorder".to_string()
+        })?;
+        let path = self.dir.join("replay.json");
+        let cfg = read_config(&path)?;
+        let dir = cfg
+            .clip_dir()?
+            .unwrap_or_else(|| videos_dir().join("ColdSteel"));
+        if cfg
+            .dir
+            .as_deref()
+            .is_some_and(|raw| Path::new(raw) != dir.as_path())
+        {
+            // Resolve legacy relative settings once, before a different client lists clips.
+            save_config_at(&path, &cfg)?;
+        }
+        fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let log_path = self.dir.join("replay.log");
+        let log = fs::File::create(&log_path)
+            .map_err(|e| format!("create {}: {e}", log_path.display()))?;
+        remove_file(&self.dir.join("replay.pending"))?;
+        remove_file(&self.dir.join("replay.pid"))?;
+        let mut last_error = "could not start instant replay".to_string();
+        for &capture in capture_targets(&backend) {
+            remove_file(&self.sock)?;
+            let mut child = match spawn_recorder(&backend, &cfg, &dir, &self.sock, capture, &log) {
+                Ok(child) => child,
+                Err(error) => {
+                    last_error = error;
+                    continue;
+                }
+            };
+            match wait_until_ready(&mut child, &self.sock, capture == "portal") {
+                Ok(true) => {
+                    #[cfg(target_os = "linux")]
+                    if let Err(error) = linux::identify(child.id() as i32, &self.sock)
+                        .and_then(|r| r.ok_or_else(|| "cannot identify replay recorder".to_string()))
+                    {
+                        let cleanup = combine(terminate_child(&mut child), remove_file(&self.sock));
+                        return combine(Err(error), cleanup);
+                    }
+                    let pid = child.id().to_string();
+                    let result = publish_child(child, &self.dir.join("replay.pid"), pid.as_bytes());
+                    if result.is_err() {
+                        return combine(result, remove_file(&self.sock));
+                    }
+                    return Ok(());
+                }
+                Ok(false) => {
+                    last_error = format!("{backend} did not become ready with -w {capture}")
+                }
+                Err(error) => last_error = error,
+            }
+            terminate_child(&mut child)?;
+        }
+        remove_file(&self.sock)?;
+        Err(last_error)
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        // A marker is a cancellation token, never authority to signal a PID.
+        let cancel = remove_file(&self.dir.join("replay.pending"));
+        let stop = || {
+            #[cfg(target_os = "linux")]
+            if let Some(recorder) = linux::recorder(&self.dir, &self.sock)? {
+                recorder.stop()?;
+            }
+            combine(
+                remove_file(&self.dir.join("replay.pid")),
+                remove_file(&self.sock),
+            )
+        };
+        combine(cancel, stop())
+    }
+}
+
+fn combine(first: Result<(), String>, second: Result<(), String>) -> Result<(), String> {
+    match (first, second) {
+        (Err(a), Err(b)) => Err(format!("{a}; {b}")),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+        _ => Ok(()),
+    }
+}
+
+fn remove_file(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("remove {}: {error}", path.display())),
+    }
+}
+
+fn terminate_child(child: &mut Child) -> Result<(), String> {
+    child.kill().map_err(|e| format!("stop replay child: {e}"))?;
+    child.wait().map_err(|e| format!("reap replay child: {e}"))?;
     Ok(())
 }
 
-pub fn save() -> Result<String, String> {
-    cleanup_stale_pending_marker();
-    let pid = recorder_pid().ok_or_else(|| "instant replay is off".to_string())?;
-    let sock = ipc_path();
-    if !sock.exists() {
-        return Err("replay is waiting for screen-capture permission".into());
+fn publish_child(mut child: Child, path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Err(error) = write_atomic(path, data) {
+        return combine(Err(error), terminate_child(&mut child));
     }
-    let post_seconds = load_config().post_seconds;
-    if post_seconds == 0 {
-        return trigger_save(pid, &sock);
-    }
-    // Cross-process guard: a marker file so concurrent CLI/GUI saves cannot stack.
-    let marker = pending_marker_path();
-    let now = now_ms();
-    let initial = PendingMarker {
-        owner_pid: std::process::id(),
-        target_pid: pid,
-        created_ms: now,
-        timeout_ms: u64::from(post_seconds) * 1000 + PENDING_MARKER_GRACE_MS,
-    };
-    let mut created = create_pending_marker(&marker, &initial)?;
-    if !created {
-        let _ = cleanup_stale_pending_marker_at(&marker, now);
-        created = create_pending_marker(&marker, &initial)?;
-        if !created {
-            return Err("a clip save is already pending".into());
-        }
-    }
-    #[cfg(unix)]
-    {
-        // The helper must outlive a short-lived CLI process, so run it detached.
-        let child_pid = match spawn_delayed_save(pid, &sock, post_seconds, &marker) {
-            Ok(child_pid) => child_pid,
-            Err(error) => {
-                let _ = fs::remove_file(&marker);
-                return Err(error);
-            }
-        };
-        // The marker now belongs to the detached helper so a crash is detected promptly.
-        let owned = PendingMarker {
-            owner_pid: child_pid,
-            ..initial
-        };
-        if let Err(error) = update_pending_marker_owner(&marker, &owned) {
-            kill_pid(child_pid as i32);
-            let _ = fs::remove_file(&marker);
-            return Err(error);
-        }
-        Ok(format!("Saving clip in {post_seconds}s…"))
-    }
-    #[cfg(not(unix))]
-    {
-        thread::spawn(move || {
-            thread::sleep(Duration::from_secs(post_seconds as u64));
-            if let Err(error) = trigger_save(pid, &sock) {
-                eprintln!("coldsteel: replay save failed: {error}");
-            }
-            let _ = fs::remove_file(&marker);
-        });
-        Ok(format!("Saving clip in {post_seconds}s…"))
-    }
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
-fn pending_marker_path() -> PathBuf {
-    config_dir().join("replay.pending")
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Serialize, Deserialize)]
 struct PendingMarker {
-    /// PID of the process responsible for removing the marker (helper, or this process on Windows).
     owner_pid: u32,
-    /// Replay recorder PID the delayed save will target.
     target_pid: i32,
     created_ms: u64,
     timeout_ms: u64,
 }
 
-fn marker_owner_alive(owner_pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        if owner_pid == 0 || owner_pid > i32::MAX as u32 {
-            return false;
-        }
-        process_alive(owner_pid as i32)
-    }
-    #[cfg(not(unix))]
-    {
-        // No portable PID probe here; expiration bounds stale markers on non-Unix.
-        let _ = owner_pid;
-        true
-    }
-}
-
-fn pending_marker_stale_bytes(bytes: &[u8], now_ms: u64) -> bool {
-    let Ok(marker) = serde_json::from_slice::<PendingMarker>(bytes) else {
-        return true;
-    };
-    let expires_ms = marker.created_ms.saturating_add(marker.timeout_ms);
-    marker.target_pid <= 0
-        || now_ms >= expires_ms
-        || !marker_owner_alive(marker.owner_pid)
-}
-
-fn create_pending_marker(path: &Path, marker: &PendingMarker) -> Result<bool, String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let mut file = match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
-        Err(e) => return Err(format!("create {}: {e}", path.display())),
-    };
-    let body = serde_json::to_vec(marker).map_err(|e| e.to_string())?;
-    if let Err(e) = file.write_all(&body) {
-        let _ = fs::remove_file(path);
-        return Err(format!("write {}: {e}", path.display()));
-    }
-    Ok(true)
-}
-
-#[cfg(unix)]
-fn update_pending_marker_owner(path: &Path, marker: &PendingMarker) -> Result<(), String> {
-    write_atomic(path, &serde_json::to_vec(marker).map_err(|e| e.to_string())?)
-}
-
-/// Remove a pending-save marker when its timeout elapsed or its owner process is gone.
-fn cleanup_stale_pending_marker_at(path: &Path, now_ms: u64) -> bool {
-    let Ok(bytes) = fs::read(path) else {
-        return false;
-    };
-    if bytes.is_empty() {
-        // create_pending_marker claims the filename before writing JSON; do not
-        // delete a just-created empty marker out from under a concurrent save.
-        let mtime_ms = fs::metadata(path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
-        if now_ms.saturating_sub(mtime_ms) < 2_000 {
-            return false;
-        }
-    }
-    if !pending_marker_stale_bytes(&bytes, now_ms) {
-        return false;
-    }
-    // Re-check before deleting so a marker just recreated by a concurrent save survives.
-    if fs::read(path).ok().as_deref() != Some(bytes.as_slice()) {
-        return false;
-    }
-    fs::remove_file(path).is_ok()
-}
-
-fn cleanup_stale_pending_marker() {
-    let _ = cleanup_stale_pending_marker_at(&pending_marker_path(), now_ms());
-}
-
-#[cfg(unix)]
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-#[cfg(unix)]
-fn spawn_delayed_save(pid: i32, sock: &Path, delay: u32, marker: &Path) -> Result<u32, String> {
-    let fallback = format!(
-        "[ -S {sock_arg} ] && kill -USR1 {pid}",
-        sock_arg = shell_quote(&sock.to_string_lossy())
-    );
-    let save = match find_command("gsr-cli") {
-        Some(cli) => format!(
-            "{} -ipc {} save-replay || {{ {fallback}; }}",
-            shell_quote(&cli.to_string_lossy()),
-            shell_quote(&sock.to_string_lossy())
-        ),
-        None => fallback,
-    };
-    let save = if command_exists("timeout") {
-        format!("timeout 8 sh -c {}", shell_quote(&save))
-    } else {
-        save
-    };
-    let script = format!(
-        "sleep {delay} && ({save}); rm -f {}",
-        shell_quote(&marker.to_string_lossy())
-    );
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", &script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("start delayed save: {e}"))?;
-    let child_pid = child.id();
-    thread::spawn(move || {
-        let _ = child.wait();
+#[cfg(any(target_os = "linux", test))]
+fn pending_save(path: &Path, now: u64, pid: i32, helper: Option<u32>) -> Result<(), String> {
+    let marker = read_for_update(path)?
+        .and_then(|bytes| serde_json::from_slice::<PendingMarker>(&bytes).ok());
+    let active = marker.filter(|m| {
+        m.target_pid > 1
+            && m.owner_pid > 1
+            && now < m.created_ms.saturating_add(m.timeout_ms)
+            && (!cfg!(target_os = "linux") || Path::new(&format!("/proc/{}", m.owner_pid)).exists())
     });
-    Ok(child_pid)
-}
-
-fn trigger_save(pid: i32, sock: &Path) -> Result<String, String> {
-    if let Some(cli) = find_command("gsr-cli").filter(|_| sock.exists()) {
-        let sock_arg = sock.to_str().unwrap_or("");
-        let output = if command_exists("timeout") {
-            Command::new("timeout")
-                .arg("8")
-                .arg(&cli)
-                .args(["-ipc", sock_arg, "save-replay"])
-                .output()
-        } else {
-            Command::new(&cli)
-                .args(["-ipc", sock_arg, "save-replay"])
-                .output()
-        }
-        .map_err(|e| format!("gsr-cli: {e}"))?;
-        if output.status.success() {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            return Ok(if path.is_empty() {
-                "replay saved".into()
-            } else {
-                path
-            });
-        }
-    }
-    #[cfg(unix)]
-    {
-        let rc = unsafe { libc::kill(pid, libc::SIGUSR1) };
-        if rc != 0 {
-            return Err("could not signal the replay recorder".into());
-        }
-        return Ok("replay save requested".into());
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        Err("instant replay requires Linux".into())
+    match (helper, active) {
+        (Some(owner), Some(m)) if owner == m.owner_pid && pid == m.target_pid => Ok(()),
+        (Some(_), _) => Err("replay save cancelled".into()),
+        (None, Some(_)) => Err("a clip save is already pending".into()),
+        (None, None) => remove_file(path),
     }
 }
 
@@ -620,7 +536,7 @@ fn spawn_recorder(
     sock: &Path,
     capture: &str,
     log: &fs::File,
-) -> Result<u32, String> {
+) -> Result<Child, String> {
     let backend_path = find_command(backend).unwrap_or_else(|| PathBuf::from(backend));
     let buffer = cfg.seconds.saturating_add(cfg.post_seconds);
     let mut cmd = Command::new(backend_path);
@@ -637,7 +553,8 @@ fn spawn_recorder(
         "-o",
     ])
     .arg(dir)
-    .args(["-ipc", sock.to_str().unwrap_or("/tmp/coldsteel-replay.sock")])
+    .arg("-ipc")
+    .arg(sock)
     .stdin(Stdio::null())
     .stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?))
     .stderr(Stdio::from(log.try_clone().map_err(|e| e.to_string())?));
@@ -656,13 +573,7 @@ fn spawn_recorder(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let child = cmd.spawn().map_err(|e| format!("start {backend}: {e}"))?;
-    let pid = child.id();
-    thread::spawn(move || {
-        let mut child = child;
-        let _ = child.wait();
-    });
-    Ok(pid)
+    cmd.spawn().map_err(|e| format!("start {backend}: {e}"))
 }
 
 fn capture_targets(backend: &str) -> &'static [&'static str] {
@@ -748,10 +659,6 @@ fn backend_name() -> Option<String> {
     find_command("gpu-screen-recorder").map(|path| path.to_string_lossy().into_owned())
 }
 
-fn command_exists(name: &str) -> bool {
-    find_command(name).is_some()
-}
-
 fn find_command(name: &str) -> Option<PathBuf> {
     find_in_path(name).or_else(|| {
         home_dir()
@@ -767,10 +674,6 @@ fn portal_token_path() -> PathBuf {
     config_dir().join("replay-portal.token")
 }
 
-fn pid_path() -> PathBuf {
-    config_dir().join("replay.pid")
-}
-
 fn ipc_path() -> PathBuf {
     env::var("XDG_RUNTIME_DIR")
         .ok()
@@ -779,95 +682,29 @@ fn ipc_path() -> PathBuf {
         .unwrap_or_else(|| config_dir().join("replay.sock"))
 }
 
-fn recorder_pid() -> Option<i32> {
-    let text = fs::read_to_string(pid_path()).ok()?;
-    let pid: i32 = text.trim().parse().ok()?;
-    if process_alive(pid) && is_recorder_process(pid) {
-        Some(pid)
+fn wait_until_ready(child: &mut Child, sock: &Path, portal: bool) -> Result<bool, String> {
+    let timeout = if portal {
+        Duration::from_millis(400)
     } else {
-        let _ = fs::remove_file(pid_path());
-        None
-    }
-}
-
-/// Guard against PID reuse: only treat a live PID as ours if it is actually
-/// gpu-screen-recorder (otherwise `stop()` could kill an unrelated process).
-fn is_recorder_process(pid: i32) -> bool {
-    #[cfg(unix)]
-    {
-        let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-        if comm.trim().starts_with("gpu-screen-rec") {
-            return true;
-        }
-        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        let first = cmdline.split(|b| *b == 0).next().unwrap_or_default();
-        let first = String::from_utf8_lossy(first);
-        Path::new(first.as_ref())
-            .file_name()
-            .map(|name| name == "gpu-screen-recorder")
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
-}
-
-fn wait_until_ready(pid: i32, sock: &Path, timeout: Duration) -> bool {
+        Duration::from_secs(3)
+    };
     let start = std::time::Instant::now();
-    while start.elapsed() < timeout {
-        if sock.exists() && process_alive(pid) {
-            return true;
+    loop {
+        if child
+            .try_wait()
+            .map_err(|e| format!("check replay recorder: {e}"))?
+            .is_some()
+        {
+            return Ok(false);
         }
-        if !process_alive(pid) {
-            return false;
+        if sock.exists() {
+            return Ok(true);
         }
-        thread::sleep(Duration::from_millis(50));
-    }
-    sock.exists() && process_alive(pid)
-}
-
-fn kill_pid(pid: i32) {
-    #[cfg(unix)]
-    {
-        unsafe {
-            libc::kill(pid, libc::SIGINT);
+        if start.elapsed() >= timeout {
+            // Portal permission may still be awaiting the user.
+            return Ok(portal);
         }
-        for _ in 0..20 {
-            if !process_alive(pid) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
-        }
-        for _ in 0..10 {
-            if !process_alive(pid) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-    }
-}
-
-fn process_alive(pid: i32) -> bool {
-    #[cfg(unix)]
-    {
-        unsafe { libc::kill(pid, 0) == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
+        thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -883,6 +720,117 @@ fn videos_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsutil::TempDir;
+
+    #[test]
+    fn clip_paths_are_persisted_without_depending_on_the_next_working_directory() {
+        let dir = TempDir::new("clip-path");
+        let path = dir.join("replay.json");
+        for (input, expected) in [
+            ("clips", Some(env::current_dir().unwrap().join("clips"))),
+            ("~/My Clips", home_dir().map(|home| home.join("My Clips"))),
+        ] {
+            let cfg = ReplayConfig {
+                dir: Some(input.into()),
+                ..Default::default()
+            };
+            let Some(expected) = expected else {
+                assert!(save_config_at(&path, &cfg).is_err());
+                continue;
+            };
+            save_config_at(&path, &cfg).unwrap();
+            let saved: ReplayConfig = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved.dir.as_deref(), expected.to_str());
+            assert_eq!(cfg.output_dir(), expected);
+        }
+    }
+
+    #[test]
+    fn concurrent_config_changes_preserve_both_settings() {
+        let dir = TempDir::new("replay-writers");
+        let barrier = std::sync::Barrier::new(2);
+        thread::scope(|scope| {
+            for (seconds, fps) in [(Some(47), None), (None, Some(96))] {
+                let dir = &dir;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let replay = ReplayLock::at(dir.to_path_buf(), dir.join("sock")).unwrap();
+                    replay.configure(seconds, None, fps, None, None).unwrap();
+                });
+            }
+        });
+        let saved = read_config(&dir.join("replay.json")).unwrap();
+        assert_eq!((saved.seconds, saved.fps), (47, 96));
+    }
+
+    #[test]
+    fn disabling_cancels_pending_save_even_if_settings_cannot_be_written() {
+        let dir = TempDir::new("replay-disable");
+        let sock = dir.join("sock");
+        let marker = dir.join("replay.pending");
+        fs::create_dir(dir.join("replay.json")).unwrap();
+        fs::write(&marker, b"stale").unwrap();
+        fs::write(&sock, b"").unwrap();
+        let replay = ReplayLock::at(dir.to_path_buf(), sock.clone()).unwrap();
+        let error = replay.set_enabled(false).unwrap_err();
+        assert!(error.contains("replay.json"));
+        assert!(!marker.exists());
+        assert!(!sock.exists());
+    }
+
+    #[test]
+    fn disable_reports_both_stop_and_persistence_errors() {
+        let dir = TempDir::new("replay-errors");
+        let sock = dir.join("replay.sock");
+        fs::create_dir(&sock).unwrap();
+        let path = dir.join("replay.json");
+        fs::write(&path, br#"{"enabled":true,"dir":"~other/clips"}"#).unwrap();
+        let replay = ReplayLock::at(dir.to_path_buf(), sock).unwrap();
+        let error = replay.set_enabled(false).unwrap_err();
+        assert!(error.contains("replay.sock") && error.contains("~other/clips"));
+        assert!(read_config(&path).unwrap().enabled);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopping_does_not_signal_a_recycled_marker_owner_or_recorder_pid() {
+        use std::os::unix::process::CommandExt;
+
+        let dir = TempDir::new("replay-stale");
+        let replay = ReplayLock::at(dir.to_path_buf(), dir.join("sock")).unwrap();
+        let mut unrelated = Command::new("/bin/cat")
+            .arg0("gpu-screen-recorder")
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = unrelated.id();
+        fs::write(dir.join("replay.pid"), pid.to_string()).unwrap();
+        let marker = PendingMarker {
+            owner_pid: pid,
+            target_pid: pid as i32,
+            created_ms: now_ms(),
+            timeout_ms: 10_000,
+        };
+        let path = dir.join("replay.pending");
+        fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        replay.stop().unwrap();
+        // wait closes the pipe. An untouched cat exits normally on EOF.
+        assert!(unrelated.wait().unwrap().success());
+        assert!(!path.exists());
+        assert!(!dir.join("replay.pid").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_pid_publication_terminates_and_reaps_the_child() {
+        let dir = TempDir::new("replay-publication");
+        let child = Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        let pid = child.id();
+        assert!(publish_child(child, &dir, pid.to_string().as_bytes()).is_err());
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
 
     #[test]
     fn replay_config_clamps_and_defaults() {
@@ -999,24 +947,16 @@ mod tests {
         assert_eq!(saved.fps, 15);
         assert!(!saved.audio);
         assert!(saved.enabled);
-        assert_eq!(saved.dir.as_deref(), Some("/tmp/clips"));
+        assert_eq!(saved.output_dir(), std::path::absolute("/tmp/clips").unwrap());
         let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
         assert!(!tmp.exists());
         let _ = fs::remove_file(&path);
     }
 
-    fn temp_marker(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "coldsteel-replay-{name}-{}-{}.pending",
-            std::process::id(),
-            now_ms()
-        ))
-    }
-
     #[test]
-    fn active_pending_marker_blocks_double_save() {
-        let path = temp_marker("active");
-        let _ = fs::remove_file(&path);
+    fn cancelled_helper_cannot_save_or_remove_a_newer_request() {
+        let dir = TempDir::new("replay-pending");
+        let path = dir.join("replay.pending");
         let now = now_ms();
         let marker = PendingMarker {
             owner_pid: std::process::id(),
@@ -1024,62 +964,50 @@ mod tests {
             created_ms: now,
             timeout_ms: 5_000,
         };
-        assert!(create_pending_marker(&path, &marker).unwrap());
-        assert!(!create_pending_marker(&path, &marker).unwrap());
-        assert!(!cleanup_stale_pending_marker_at(&path, now + 1_000));
+        fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        assert!(pending_save(&path, now, 1234, None).is_err());
+        assert!(pending_save(&path, now, 1234, Some(marker.owner_pid + 1)).is_err());
+        assert!(pending_save(&path, now, 2345, Some(marker.owner_pid)).is_err());
         assert!(path.exists());
-        let _ = fs::remove_file(&path);
+        pending_save(&path, now, 1234, Some(marker.owner_pid)).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(pending_save(&path, now, 1234, Some(marker.owner_pid)).is_err());
     }
 
     #[test]
-    fn expired_pending_marker_is_removed_and_recreated() {
-        let path = temp_marker("expired");
-        let _ = fs::remove_file(&path);
+    fn expired_or_corrupt_pending_markers_do_not_block_another_save() {
+        let dir = TempDir::new("replay-expired");
+        let path = dir.join("replay.pending");
         let marker = PendingMarker {
             owner_pid: std::process::id(),
             target_pid: 1234,
             created_ms: 10_000,
             timeout_ms: 2_000,
         };
-        assert!(create_pending_marker(&path, &marker).unwrap());
-        assert!(cleanup_stale_pending_marker_at(&path, 12_000));
-        assert!(!path.exists());
-        assert!(create_pending_marker(&path, &marker).unwrap());
-        let _ = fs::remove_file(&path);
+        for bytes in [
+            serde_json::to_vec(&marker).unwrap(),
+            Vec::new(),
+            b"not-json".to_vec(),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            pending_save(&path, 12_000, 1234, None).unwrap();
+            assert!(!path.exists());
+        }
     }
 
-    #[test]
-    fn legacy_or_corrupt_pending_marker_is_stale() {
-        let path = temp_marker("legacy");
-        let now = now_ms();
-        fs::write(&path, b"").unwrap();
-        assert!(!cleanup_stale_pending_marker_at(&path, now));
-        assert!(path.exists());
-        assert!(cleanup_stale_pending_marker_at(&path, now + 3_000));
-        assert!(!path.exists());
-
-        fs::write(&path, b"not-json").unwrap();
-        assert!(cleanup_stale_pending_marker_at(&path, now));
-        assert!(!path.exists());
-    }
-
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn pending_marker_with_dead_owner_is_stale() {
-        let path = temp_marker("dead-owner");
-        let _ = fs::remove_file(&path);
-        let now = now_ms();
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let dead_pid = child.id();
-        let _ = child.wait();
+        let dir = TempDir::new("replay-dead");
+        let path = dir.join("replay.pending");
         let marker = PendingMarker {
-            owner_pid: dead_pid,
+            owner_pid: i32::MAX as u32,
             target_pid: 1234,
-            created_ms: now,
+            created_ms: 10_000,
             timeout_ms: 60_000,
         };
-        assert!(create_pending_marker(&path, &marker).unwrap());
-        assert!(cleanup_stale_pending_marker_at(&path, now));
+        fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+        pending_save(&path, 12_000, 1234, None).unwrap();
         assert!(!path.exists());
     }
 }

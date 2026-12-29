@@ -1,6 +1,6 @@
 //! Per-game/custom audio profiles: create, save, import/export, apply.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -30,6 +30,8 @@ fn default_schema() -> u32 {
 #[serde(deny_unknown_fields)]
 pub struct ProfileMixer {
     pub channels: Channels,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub muted_channels: BTreeSet<String>,
     #[serde(default)]
     pub target: Option<String>,
     #[serde(default)]
@@ -94,6 +96,7 @@ impl Profile {
             match_processes: Vec::new(),
             mixer: ProfileMixer {
                 channels: state.channels.clone(),
+                muted_channels: state.muted_channels.clone(),
                 target: state.target.clone(),
                 dial_mode: state.dial_mode,
                 channel_targets: state.channel_targets.clone(),
@@ -214,6 +217,9 @@ pub fn validate_profile(profile: &mut Profile) -> Result<(), String> {
         if !(0..=100).contains(&value) {
             return Err(format!("channel {name} must be 0..100"));
         }
+    }
+    if profile.mixer.muted_channels.iter().any(|ch| !CHANNELS.contains(&ch.as_str())) {
+        return Err("unknown muted mixer channel".into());
     }
     normalize_sink(&mut profile.mixer.target, "mixer target")?;
     for (channel, slot) in [
@@ -438,6 +444,7 @@ pub fn apply_profile_mixer(state_path: &Path, profile: &Profile) -> Result<Mixer
         .transpose()?;
     update_mixer_state(state_path, |state| {
         state.channels = profile.mixer.channels.clone();
+        state.muted_channels.clone_from(&profile.mixer.muted_channels);
         state.target = profile.mixer.target.clone();
         state.dial_mode = profile.mixer.dial_mode;
         state.channel_targets = profile.mixer.channel_targets.clone();
@@ -461,15 +468,11 @@ pub fn apply_profile_device(profile: &Profile, device: &ArctisNovaPro) -> Result
     if let Some(level) = profile.device.mic_gain {
         device.set_mic_gain(level)?;
     }
-    if let Some(preset) = profile.device.eq_preset {
-        device.set_eq_preset(preset)?;
-    }
-    if let Some(bands) = &profile.device.eq_bands {
-        // set_eq selects the Custom preset (4); only send bands when the saved
-        // profile actually ends on Custom, otherwise Flat/preset would be overwritten.
-        if profile.device.eq_preset.unwrap_or(4) == 4 {
-            device.set_eq(bands)?;
-        }
+    match (profile.device.eq_preset, &profile.device.eq_bands) {
+        (None | Some(4), Some(bands)) => device.set_eq(bands)?,
+        // Older snapshots also stored inactive custom bands alongside stock presets.
+        (Some(preset), _) => device.set_eq_preset(preset)?,
+        _ => {}
     }
     Ok(())
 }
@@ -836,6 +839,7 @@ mod tests {
                     media: 55,
                     aux: 100,
                 },
+                muted_channels: Default::default(),
                 target: None,
                 dial_mode: DialMode::Chatmix,
                 channel_targets: ChannelTargets::default(),
@@ -971,6 +975,23 @@ mod tests {
         assert_eq!(applied.sonar, state.sonar);
         assert_eq!(applied.dial_mode, DialMode::Volume);
         assert_eq!(load_mixer_state(&state_path).sonar, state.sonar);
+    }
+
+    #[test]
+    fn muted_channel_round_trips_without_losing_the_fader() {
+        let dir = temp_dir("mute");
+        let path = dir.join("mixer.json");
+        let mut state = MixerState::default();
+        state.channels.chat = 13;
+        state.muted_channels.insert("chat".into());
+        let mut profile = Profile::from_mixer("Quiet", &state);
+        save_profile(&dir, &mut profile, false).unwrap();
+        let (_, saved) = load_profile(&dir, "Quiet").unwrap();
+        let restored = apply_profile_mixer(&path, &saved).unwrap();
+        assert!(restored.muted_channels.contains("chat"));
+        assert_eq!(restored.channels.chat, 13);
+        profile.mixer.muted_channels.insert("master".into());
+        assert!(validate_profile(&mut profile).is_err());
     }
 
     #[test]

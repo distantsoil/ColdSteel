@@ -14,7 +14,7 @@ use std::process::Command;
 use minisign_verify::{PublicKey, Signature};
 use serde_json::Value;
 
-use crate::fsutil::home_dir;
+use crate::fsutil::{home_dir, open_lock_file};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -126,39 +126,22 @@ pub fn install_to(
         .sha256
         .as_deref()
         .ok_or_else(|| "release is missing a SHA256SUMS entry for this asset".to_string())?;
-    let cache = cache_dir()?;
-    fs::create_dir_all(&cache).map_err(|e| format!("create {}: {e}", cache.display()))?;
-    let download = cache.join(&release.asset_name);
-    let signature = cache.join(format!("{}.minisig", release.asset_name));
+    let target = install_target(dest);
+    let _lock = lock_update(target)?;
+    let stage = stage_dir(target.parent().ok_or("missing installation directory")?)?;
+    let download = stage
+        .path()
+        .join(if target == dest { "update" } else { "update.dmg" });
+    let signature = stage.path().join("update.minisig");
     http_download(&release.asset_url, &download)
         .map_err(|e| format!("could not download release binary: {e}"))?;
-    if let Err(e) = http_download(&format!("{}.minisig", release.asset_url), &signature) {
-        let _ = fs::remove_file(&download);
-        let _ = fs::remove_file(&signature);
-        return Err(format!("could not download minisign signature: {e}"));
-    }
-    let actual = match sha256_file(&download) {
-        Ok(hash) => hash,
-        Err(e) => {
-            let _ = fs::remove_file(&download);
-            let _ = fs::remove_file(&signature);
-            return Err(e);
-        }
-    };
-    if !actual.eq_ignore_ascii_case(expected) {
-        let _ = fs::remove_file(&download);
-        let _ = fs::remove_file(&signature);
+    http_download(&format!("{}.minisig", release.asset_url), &signature)
+        .map_err(|e| format!("could not download minisign signature: {e}"))?;
+    if !sha256_file(&download)?.eq_ignore_ascii_case(expected) {
         return Err("downloaded update failed SHA-256 verification".into());
     }
-    if let Err(e) = verify_minisign(&download, &signature) {
-        let _ = fs::remove_file(&download);
-        let _ = fs::remove_file(&signature);
-        return Err(e);
-    }
-    let result = install_verified(&download, dest, &release.version);
-    let _ = fs::remove_file(&download);
-    let _ = fs::remove_file(&signature);
-    result?;
+    verify_minisign(&download, &signature)?;
+    install_verified(&download, dest, &release.version)?;
     if restart_service {
         restart_mixer_service();
     }
@@ -179,9 +162,6 @@ fn install_verified(download: &Path, dest: &Path, _version: &str) -> Result<(), 
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(download, fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("chmod {}: {e}", download.display()))?;
-    }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     replace_file(download, dest)
 }
@@ -309,31 +289,47 @@ fn compare_versions(a: &(Vec<u64>, Option<Vec<PreId>>), b: &(Vec<u64>, Option<Ve
     }
 }
 
-fn cache_dir() -> Result<PathBuf, String> {
-    #[cfg(windows)]
-    let base = env::var("LOCALAPPDATA")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().map(|h| h.join("AppData").join("Local")).unwrap_or_default());
-    #[cfg(not(windows))]
-    let base = env::var("XDG_CACHE_HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().map(|h| h.join(".cache")).unwrap_or_default());
-    if base.as_os_str().is_empty() {
-        return Err("no cache directory available".into());
+fn install_target(exe: &Path) -> &Path {
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = app_bundle(exe) {
+        return bundle;
     }
-    Ok(base.join("coldsteel").join("updates"))
+    exe
+}
+
+// Lock a persistent sibling: replacing a binary or exchanging a bundle must
+// not give a second updater a fresh, unlocked file.
+fn lock_update(target: &Path) -> Result<File, String> {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(target.file_name().ok_or("missing installation name")?);
+    name.push(".update.lock");
+    let file = open_lock_file(&target.with_file_name(name))?;
+    file.try_lock().map_err(|e| match e {
+        fs::TryLockError::WouldBlock => {
+            format!("update already in progress for {}", target.display())
+        }
+        fs::TryLockError::Error(e) => format!("lock update for {}: {e}", target.display()),
+    })?;
+    Ok(file)
+}
+
+fn stage_dir(parent: &Path) -> Result<tempfile::TempDir, String> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .prefix(".coldsteel-update-")
+        .tempdir_in(parent)
+        .map_err(|e| format!("cannot stage update in {}: {e}", parent.display()))
 }
 
 fn install_path() -> Result<PathBuf, String> {
     let current = env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     let home = home_dir().ok_or("home directory is not set")?;
-    let target = current.as_path();
-    #[cfg(target_os = "macos")]
-    let target = app_bundle(target).unwrap_or(target);
+    let target = install_target(&current);
     let writable = dir_writable(target.parent().unwrap_or(Path::new(".")));
     install_dest(&current, writable, Path::new(&home))
 }
@@ -388,30 +384,19 @@ fn app_bundle(exe: &Path) -> Option<&Path> {
 }
 
 fn dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(".coldsteel-write-test");
-    if File::create_new(&probe).is_err() {
-        return false;
-    }
-    let _ = fs::remove_file(&probe);
-    true
+    stage_dir(dir).is_ok()
 }
 
 fn replace_file(src: &Path, dest: &Path) -> Result<(), String> {
-    let tmp = dest.with_file_name(format!(
-        ".{}.new",
-        dest.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "coldsteel".into())
-    ));
-    fs::copy(src, &tmp).map_err(|e| format!("copy update to {}: {e}", tmp.display()))?;
-    let first_error = match fs::rename(&tmp, dest) {
+    // The verified file is already on the destination filesystem.
+    let first_error = match fs::rename(src, dest) {
         Ok(()) => return Ok(()),
         Err(e) => e,
     };
     // Windows cannot atomically rename over a running/loaded executable; move
     // the old binary aside first, then install the new one.
     #[cfg(windows)]
-    {
+    if dest.is_file() {
         let backup = dest.with_file_name(format!(
             ".{}.old",
             dest.file_name()
@@ -421,21 +406,25 @@ fn replace_file(src: &Path, dest: &Path) -> Result<(), String> {
         // Left by the previous update, whose process has normally exited by now.
         let _ = fs::remove_file(&backup);
         if fs::rename(dest, &backup).is_ok() {
-            match fs::rename(&tmp, dest) {
+            match fs::rename(src, dest) {
                 Ok(()) => {
                     // Fails while the old binary still runs; the next update removes it.
                     let _ = fs::remove_file(&backup);
                     return Ok(());
                 }
                 Err(e) => {
-                    let _ = fs::rename(&backup, dest);
-                    let _ = fs::remove_file(&tmp);
+                    fs::rename(&backup, dest).map_err(|restore| {
+                        format!(
+                            "replace {}: {e}; restore from {}: {restore}",
+                            dest.display(),
+                            backup.display()
+                        )
+                    })?;
                     return Err(format!("replace {}: {e}", dest.display()));
                 }
             }
         }
     }
-    let _ = fs::remove_file(&tmp);
     Err(format!("replace {}: {first_error}", dest.display()))
 }
 
@@ -663,24 +652,33 @@ mod tests {
     }
 
     #[test]
-    fn replace_file_overwrites_existing_destination() {
-        let dir = std::env::temp_dir().join(format!(
-            "coldsteel-update-replace-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn replace_file_installs_staged_bytes_without_touching_another_download() {
+        let dir = crate::fsutil::TempDir::new("update-replace");
         let src = dir.join("download");
         let dest = dir.join("coldsteel.exe");
-        std::fs::write(&src, b"new-binary").unwrap();
-        std::fs::write(&dest, b"old-binary").unwrap();
+        let other = dir.join(".coldsteel.exe.new");
+        fs::write(&src, b"new-binary").unwrap();
+        fs::write(&dest, b"old-binary").unwrap();
+        fs::write(&other, b"another-download").unwrap();
         replace_file(&src, &dest).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"new-binary");
-        assert_eq!(std::fs::read(&src).unwrap(), b"new-binary");
-        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(fs::read(&dest).unwrap(), b"new-binary");
+        assert_eq!(fs::read(&other).unwrap(), b"another-download");
+    }
+
+    #[test]
+    fn update_lock_survives_replacement_and_releases_on_drop() {
+        let dir = crate::fsutil::TempDir::new("update-lock");
+        let dest = dir.join("coldsteel.exe");
+        let staged = dir.join("download");
+        fs::write(&dest, b"old").unwrap();
+        fs::write(&staged, b"new").unwrap();
+        let lock = lock_update(&dest).unwrap();
+        replace_file(&staged, &dest).unwrap();
+        let contender = open_lock_file(&dir.join(".coldsteel.exe.update.lock")).unwrap();
+        assert!(matches!(contender.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        drop(lock);
+        contender.try_lock().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
     }
 
     /// Two updates in a row, each while the installed exe runs: the backup of
@@ -688,25 +686,26 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn replace_file_handles_running_exe_repeatedly() {
-        let dir = std::env::temp_dir().join(format!("coldsteel-update-running-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsutil::TempDir::new("update-running");
         let src = PathBuf::from(env::var("ComSpec").unwrap());
         let dest = dir.join("coldsteel.exe");
         fs::copy(&src, &dest).unwrap();
         for _ in 0..2 {
+            let stage = stage_dir(&dir).unwrap();
+            let download = stage.path().join("download");
+            fs::copy(&src, &download).unwrap();
             // cmd.exe waits for input for as long as its stdin pipe is open.
             let mut child = Command::new(&dest)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .spawn()
                 .unwrap();
-            replace_file(&src, &dest).unwrap();
+            replace_file(&download, &dest).unwrap();
             assert!(child.try_wait().unwrap().is_none(), "exe was not running");
             assert_eq!(fs::read(&dest).unwrap(), fs::read(&src).unwrap());
             child.kill().unwrap();
             child.wait().unwrap();
         }
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -714,7 +713,7 @@ mod tests {
         let dir = crate::fsutil::TempDir::new("update-probe");
         let existing = dir.join(".coldsteel-write-test");
         fs::write(&existing, b"keep").unwrap();
-        assert!(!dir_writable(&dir));
+        assert!(dir_writable(&dir));
         assert_eq!(fs::read(existing).unwrap(), b"keep");
     }
 
@@ -841,58 +840,26 @@ mod server_tests {
     use serde_json::json;
     use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
     use tiny_http::{Header, Response, Server};
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+    use crate::fsutil::TempDir;
 
-    struct TestEnv {
-        _lock: MutexGuard<'static, ()>,
-        old_cache: Option<std::ffi::OsString>,
-        root: PathBuf,
-    }
-
-    impl TestEnv {
-        fn new(tag: &str) -> Self {
-            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let mut root = env::temp_dir();
-            root.push(format!(
-                "coldsteel-update-{tag}-{}-{}",
-                std::process::id(),
-                NEXT_ID.fetch_add(1, Ordering::SeqCst)
-            ));
-            let _ = fs::remove_dir_all(&root);
-            fs::create_dir_all(&root).unwrap();
-            let old_cache = env::var_os("XDG_CACHE_HOME");
-            let cache = root.join("cache");
-            env::set_var("XDG_CACHE_HOME", &cache);
-            TestEnv {
-                _lock: lock,
-                old_cache,
-                root,
-            }
-        }
-
-        fn path(&self, name: &str) -> PathBuf {
-            self.root.join(name)
-        }
-
-        fn download_path(&self, asset: &str) -> PathBuf {
-            self.root.join("cache").join("coldsteel").join("updates").join(asset)
-        }
-    }
-
-    impl Drop for TestEnv {
-        fn drop(&mut self) {
-            match &self.old_cache {
-                Some(value) => env::set_var("XDG_CACHE_HOME", value),
-                None => env::remove_var("XDG_CACHE_HOME"),
-            }
-            let _ = fs::remove_dir_all(&self.root);
+    fn assert_no_staging(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            assert!(
+                entry.file_type().unwrap().is_file()
+                    && matches!(
+                        entry.file_name().to_str(),
+                        Some("coldsteel" | ".coldsteel.update.lock")
+                    ),
+                "leftover update file: {:?}",
+                entry.path()
+            );
         }
     }
 
@@ -989,19 +956,60 @@ mod server_tests {
         }
     }
 
-    fn sha256_hex(bytes: &[u8], dir: &Path) -> String {
-        let path = dir.join("hash-input.bin");
-        fs::write(&path, bytes).unwrap();
-        sha256_file(&path).unwrap()
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn overlapping_installs_cannot_clobber_the_download_or_replace_the_same_target() {
+        let dir = TempDir::new("concurrent-updates");
+        let dest = dir.join("coldsteel");
+        fs::write(&dest, b"old").unwrap();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut release = ReleaseInfo {
+            version: "9.0.0".into(),
+            notes: String::new(),
+            asset_name: asset_name(),
+            asset_url: format!("http://{}/bin", server.server_addr().to_ip().unwrap()),
+            checksum_url: String::new(),
+            sha256: Some(sha256_hex(b"test")),
+            newer: true,
+        };
+        let first = release.clone();
+        let target = dest.clone();
+        let installer = thread::spawn(move || install_to(&first, &target, false));
+        let request = || server.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        request().respond(Response::from_string("test")).unwrap();
+        // Hold the signature response with the first binary fully downloaded.
+        let signature = request();
+        let other = Fixture::start();
+        other.route("/bin", 200, b"wrong bytes".to_vec());
+        other.route("/bin.minisig", 200, TEST_SIGNATURE.as_bytes().to_vec());
+        release.asset_url = format!("{}/bin", other.base);
+        for version in ["9.0.0", "8.0.0"] {
+            release.version = version.into();
+            let err = install_to(&release, &dest, false).unwrap_err();
+            assert!(err.contains("already in progress"), "{err}");
+        }
+        assert!(other.hits().is_empty());
+        let err = install_to(&release, &dir.join("other"), false).unwrap_err();
+        assert!(err.contains("SHA-256"), "{err}");
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        signature
+            .respond(Response::from_string(TEST_SIGNATURE))
+            .unwrap();
+        installer.join().unwrap().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"test");
     }
 
     #[test]
     fn check_from_install_happy_path() {
-        let env = TestEnv::new("happy");
+        let env = TempDir::new("happy");
         let fixture = Fixture::start();
         let asset = asset_name();
         let binary = b"test".to_vec();
-        let hash = sha256_hex(&binary, &env.root);
+        let hash = sha256_hex(&binary);
         fixture.route("/SHA256SUMS", 200, format!("{hash}  {asset}\n").into_bytes());
         fixture.route("/bin", 200, binary.clone());
         fixture.route("/bin.minisig", 200, TEST_SIGNATURE.as_bytes().to_vec());
@@ -1013,85 +1021,83 @@ mod server_tests {
         assert_eq!(release.asset_name, asset);
         assert_eq!(release.sha256.as_deref(), Some(hash.as_str()));
 
-        let dest = env.path("coldsteel");
+        let dest = env.join("coldsteel");
         fs::write(&dest, b"old-binary").unwrap();
         let message = install_to(&release, &dest, false).unwrap();
         assert!(message.contains("installed 9.9.9"), "{message}");
         assert!(message.contains(&dest.display().to_string()), "{message}");
         assert_eq!(fs::read(&dest).unwrap(), binary);
         assert_ne!(fs::metadata(&dest).unwrap().permissions().mode() & 0o111, 0);
-        assert!(!env.download_path(&asset).exists());
-        assert!(!env.download_path(&format!("{asset}.minisig")).exists());
+        assert_no_staging(&env);
         assert!(fixture.hits().iter().any(|hit| hit == "/bin"));
         assert!(fixture.hits().iter().any(|hit| hit == "/bin.minisig"));
     }
 
     #[test]
     fn install_rejects_wrong_minisign_signature() {
-        let env = TestEnv::new("badsig");
+        let env = TempDir::new("badsig");
         let fixture = Fixture::start();
         let asset = asset_name();
         let binary = b"tampered-binary".to_vec();
-        let hash = sha256_hex(&binary, &env.root);
+        let hash = sha256_hex(&binary);
         fixture.route("/SHA256SUMS", 200, format!("{hash}  {asset}\n").into_bytes());
         fixture.route("/bin", 200, binary);
         fixture.route("/bin.minisig", 200, TEST_SIGNATURE.as_bytes().to_vec());
         fixture.release_json("v9.9.9", &asset, &format!("{}/SHA256SUMS", fixture.base));
 
         let release = check_from(&format!("{}/release.json", fixture.base)).unwrap();
-        let dest = env.path("coldsteel");
+        let dest = env.join("coldsteel");
         fs::write(&dest, b"old-binary").unwrap();
         let err = install_to(&release, &dest, false).unwrap_err();
         assert!(err.contains("minisign signature"), "{err}");
         assert_eq!(fs::read(&dest).unwrap(), b"old-binary");
-        assert!(!env.download_path(&asset).exists());
-        assert!(!env.download_path(&format!("{asset}.minisig")).exists());
+        assert_no_staging(&env);
     }
 
     #[test]
     fn install_requires_minisign_signature() {
-        let env = TestEnv::new("nosig");
+        let env = TempDir::new("nosig");
         let fixture = Fixture::start();
         let asset = asset_name();
         let binary = b"test".to_vec();
-        let hash = sha256_hex(&binary, &env.root);
+        let hash = sha256_hex(&binary);
         fixture.route("/SHA256SUMS", 200, format!("{hash}  {asset}\n").into_bytes());
         fixture.route("/bin", 200, binary);
         fixture.release_json("v9.9.9", &asset, &format!("{}/SHA256SUMS", fixture.base));
 
         let release = check_from(&format!("{}/release.json", fixture.base)).unwrap();
-        let dest = env.path("coldsteel");
+        let dest = env.join("coldsteel");
         fs::write(&dest, b"old-binary").unwrap();
         let err = install_to(&release, &dest, false).unwrap_err();
         assert!(err.contains("minisign signature"), "{err}");
         assert_eq!(fs::read(&dest).unwrap(), b"old-binary");
-        assert!(!env.download_path(&asset).exists());
+        assert_no_staging(&env);
     }
 
     #[test]
     fn install_checksum_mismatch_keeps_dest() {
-        let env = TestEnv::new("mismatch");
+        let env = TempDir::new("mismatch");
         let fixture = Fixture::start();
         let asset = asset_name();
         let expected_bytes = b"expected-binary";
-        let hash = sha256_hex(expected_bytes, &env.root);
+        let hash = sha256_hex(expected_bytes);
         fixture.route("/SHA256SUMS", 200, format!("{hash}  {asset}\n").into_bytes());
         fixture.route("/bin", 200, b"tampered-binary".to_vec());
         fixture.route("/bin.minisig", 200, TEST_SIGNATURE.as_bytes().to_vec());
         fixture.release_json("v9.9.9", &asset, &format!("{}/SHA256SUMS", fixture.base));
 
         let release = check_from(&format!("{}/release.json", fixture.base)).unwrap();
-        let dest = env.path("coldsteel");
+        let dest = env.join("coldsteel");
         fs::write(&dest, b"old-binary").unwrap();
         let err = install_to(&release, &dest, false).unwrap_err();
         assert!(err.contains("SHA-256"), "{err}");
         assert_eq!(fs::read(&dest).unwrap(), b"old-binary");
-        assert!(!env.download_path(&asset).exists());
+        assert_no_staging(&env);
     }
 
     #[test]
     fn missing_checksum_fails_before_download() {
-        let env = TestEnv::new("nochecksum");
+        let env = TempDir::new("nochecksum");
         let fixture = Fixture::start();
         let asset = asset_name();
         let body = json!({
@@ -1104,7 +1110,7 @@ mod server_tests {
         let release = parse_release(&body.to_string(), "0.2.0", &asset).unwrap();
         assert!(release.sha256.is_none());
 
-        let dest = env.path("coldsteel");
+        let dest = env.join("coldsteel");
         fs::write(&dest, b"old-binary").unwrap();
         let err = install_to(&release, &dest, false).unwrap_err();
         assert!(err.contains("SHA256SUMS"), "{err}");
@@ -1128,17 +1134,17 @@ mod server_tests {
 
     #[test]
     fn install_is_noop_when_not_newer() {
-        let env = TestEnv::new("nonewer");
+        let env = TempDir::new("nonewer");
         let fixture = Fixture::start();
         let asset = asset_name();
-        let hash = sha256_hex(b"binary", &env.root);
+        let hash = sha256_hex(b"binary");
         fixture.route("/SHA256SUMS", 200, format!("{hash}  {asset}\n").into_bytes());
         fixture.route("/bin", 200, b"binary".to_vec());
         fixture.release_json("v0.0.1", &asset, &format!("{}/SHA256SUMS", fixture.base));
 
         let release = check_from(&format!("{}/release.json", fixture.base)).unwrap();
         assert!(!release.newer);
-        let dest = env.path("coldsteel");
+        let dest = env.join("coldsteel");
         fs::write(&dest, b"old-binary").unwrap();
         let message = install_to(&release, &dest, false).unwrap();
         assert!(message.contains("already on"), "{message}");

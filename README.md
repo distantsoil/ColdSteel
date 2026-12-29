@@ -54,6 +54,9 @@ your headset or speakers. Each has its own volume, and app routing is remembered
 ![Audio page with Master, Game, Chat, Media, Aux and Mic faders, app routing, and the ChatMix slider](assets/screenshots/audio.png)
 
 - The base-station dial balances Game against Chat, or sets the output volume.
+- Mute leaves the fader where you set it. Unmuting at 0% stays silent.
+  Setups remember channel mutes. Master and Mic use the system's mute
+  controls where available, independently of the headset's own mic button.
 - Game, Media and Aux support spatial audio with a SOFA file, and stereo EQ
   without one.
 - Microphone noise suppression needs the optional `noise-suppression-for-voice`
@@ -151,8 +154,8 @@ Use Rust 1.89 or newer. On Debian or Ubuntu, install the build dependencies:
 
 ```bash
 sudo apt install pkg-config libfontconfig1-dev libwayland-dev \
-  libxkbcommon-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
-  libmysofa-dev
+  libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev \
+  libxcursor-dev libxi-dev libxrandr-dev libmysofa-dev
 ```
 
 Build and install the binary and udev rule:
@@ -259,6 +262,10 @@ on real hardware. Please report what you find.
 
 The installer is code signed and needs no administrator rights. SmartScreen may
 still warn about a new release; check that it names a verified publisher.
+
+While SteelSeries GG, Engine or Sonar is running, ColdSteel's mixer leaves
+the base station dial and Sonar icon to GG. Quit GG from the Windows tray
+to let ColdSteel take over the dial. You can still use the app faders.
 
 ### Install on macOS
 

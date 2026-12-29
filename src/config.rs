@@ -1,6 +1,6 @@
 //! Configuration paths and the shared mixer state file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -122,6 +122,8 @@ impl ChannelTargets {
 pub struct MixerState {
     pub target: Option<String>,
     pub channels: Channels,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub muted_channels: BTreeSet<String>,
     pub dial_mode: DialMode,
     /// Per-channel playback sinks. `None` follows the master `target`.
     pub channel_targets: ChannelTargets,
@@ -140,6 +142,7 @@ impl Default for MixerState {
         Self {
             target: None,
             channels: Channels::default(),
+            muted_channels: BTreeSet::new(),
             dial_mode: DialMode::Chatmix,
             channel_targets: ChannelTargets::default(),
             sonar: SonarFx::default(),
@@ -152,6 +155,7 @@ impl Default for MixerState {
 impl MixerState {
     pub fn normalize(&mut self) {
         self.channels.clamp();
+        self.muted_channels.retain(|c| CHANNELS.contains(&c.as_str()));
         self.channel_targets.normalize();
         self.sonar.clamp();
         self.app_routes = std::mem::take(&mut self.app_routes)
@@ -323,6 +327,7 @@ mod tests {
                 media: 42,
                 aux: 100,
             },
+            muted_channels: Default::default(),
             dial_mode: DialMode::Volume,
             channel_targets: ChannelTargets {
                 game: Some("  speakers ".into()),

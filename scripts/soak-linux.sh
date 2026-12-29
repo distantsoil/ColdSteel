@@ -6,9 +6,10 @@
 #   or the mixer daemon. It exercises documented `coldsteel mix`, `profile`, and
 #   `preset` CLI commands against an already-running `coldsteel mix run` daemon.
 #   Runtime state is temporary: mixer.json and presets.json are backed up before
-#   any edit and restored atomically on exit (including failures/signals); the
-#   temporary soak profile is deleted. Do not run it concurrently with another
-#   process that edits the same configuration directory.
+#   any edit and restored atomically on exit (including failures/signals). If
+#   restoration fails, the script keeps the backups and prints their location.
+#   The temporary soak profile is deleted. Do not run it concurrently with
+#   another process that edits the same configuration directory.
 #
 # USAGE:
 #   scripts/soak-linux.sh [DURATION_SECONDS] [--interval SECONDS] [--reconnect-check]
@@ -338,13 +339,11 @@ PROFILE_CREATED=0
 
 restore_file() {
   local backup="$1" target="$2" had="$3" tmp
-  tmp="${target}.soak-restore.$$"
   if ((had)); then
-    if cp -p "$backup" "$tmp" 2>/dev/null; then
-      mv -f "$tmp" "$target" 2>/dev/null || rm -f "$tmp"
-    else
+    tmp="$(mktemp "${target}.soak-restore.XXXXXX")" || return 1
+    if ! cp -p "$backup" "$tmp" || ! mv -fT "$tmp" "$target"; then
       rm -f "$tmp"
-      printf 'warning: could not restore %s from %s\n' "$target" "$backup" >&2
+      return 1
     fi
   else
     rm -f "$target"
@@ -352,14 +351,25 @@ restore_file() {
 }
 
 cleanup() {
-  local status=$?
-  trap - EXIT INT TERM
+  local status=$? restore_failed=0
+  trap - EXIT
+  trap '' INT TERM
   if ((PROFILE_CREATED)); then
     "$BIN" profile delete "$TEMP_PROFILE" >/dev/null 2>&1 || true
   fi
-  restore_file "$BACKUP_DIR/mixer.json" "$MIXER_JSON" "$HAD_MIXER"
-  restore_file "$BACKUP_DIR/presets.json" "$PRESETS_JSON" "$HAD_PRESETS"
-  rm -rf "$BACKUP_DIR"
+  restore_file "$BACKUP_DIR/mixer.json" "$MIXER_JSON" "$HAD_MIXER" || restore_failed=1
+  restore_file "$BACKUP_DIR/presets.json" "$PRESETS_JSON" "$HAD_PRESETS" || restore_failed=1
+  if ((restore_failed)); then
+    printf 'error: could not restore configuration; backups kept at %s\n' "$BACKUP_DIR" >&2
+    ((status != 0)) || status=1
+  else
+    rm -rf "$BACKUP_DIR"
+  fi
+  if ((status == 0)); then
+    log "RESULT: PASSED"
+  else
+    log "RESULT: FAILED"
+  fi
   exit "$status"
 }
 trap cleanup EXIT
@@ -558,8 +568,6 @@ fi
 ELAPSED=$(($(date +%s) - START_TS))
 log "summary: cycles=$CYCLE elapsed=${ELAPSED}s failures=$FAILURES log_source=$LOG_SOURCE"
 if ((FAILURES > 0)); then
-  log "RESULT: FAILED"
   exit 1
 fi
-log "RESULT: PASSED"
 exit 0
