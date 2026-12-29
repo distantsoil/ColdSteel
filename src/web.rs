@@ -1255,11 +1255,9 @@ mod tests {
     fn hosted_panel_serves_and_frees_its_port_when_dropped() {
         use std::io::{Read, Write};
 
-        let free = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = free.local_addr().unwrap().port();
+        let panel = WebPanel::spawn(0, None).unwrap();
+        let port = panel.port;
         assert!(WebPanel::spawn(port, None).is_err(), "port is taken");
-        drop(free);
-        let panel = WebPanel::spawn(port, None).unwrap();
         assert_eq!(panel.url(), format!("http://127.0.0.1:{port}/"));
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         write!(stream, "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").unwrap();
