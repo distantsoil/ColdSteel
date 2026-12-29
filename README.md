@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://github.com/distantsoil/ColdSteel/releases/latest/download/coldsteel-windows-x86_64-setup.exe"><img src="assets/buttons/download-windows.svg" alt="Download the signed ColdSteel installer for Windows" height="56"></a>
   <a href="#install-on-linux"><img src="assets/buttons/install-linux.svg" alt="Install ColdSteel on CachyOS, Arch and other Linux systems" height="56"></a>
-  <a href="#install-on-macos"><img src="assets/buttons/install-macos.svg" alt="Install ColdSteel on macOS" height="56"></a>
+  <a href="#install-on-macos"><img src="assets/buttons/install-macos.svg" alt="Install the signed and notarized ColdSteel app on macOS" height="56"></a>
 </p>
 
 <p align="center">
@@ -262,15 +262,19 @@ still warn about a new release; check that it names a verified publisher.
 
 ### Install on macOS
 
+**ColdSteel for macOS is signed and notarized.** Starting with v0.3.1, both
+the app and the DMG are signed with a Developer ID and notarized by Apple
+for Apple silicon and Intel Macs.
+
 Download the DMG for your Mac, open it and drag ColdSteel to Applications:
 
 - [Apple silicon](https://github.com/distantsoil/ColdSteel/releases/latest/download/coldsteel-macos-aarch64.dmg) (M1 or newer)
 - [Intel](https://github.com/distantsoil/ColdSteel/releases/latest/download/coldsteel-macos-x86_64.dmg)
 
-**Upgrading from 0.3.0 or earlier?** Those builds are not signed with an Apple
-Developer ID. Quit ColdSteel and install the first signed release from its DMG
-instead of using the old in-app updater. Later updates replace the entire signed,
-notarized app. The standalone command-line tool still updates as a single file.
+**Upgrading from v0.3.0 or earlier?** Quit ColdSteel and replace it using the
+DMG above instead of the old in-app updater. You only need to do this once.
+From v0.3.1 onward, in-app updates replace the whole app to preserve its
+signature. The standalone command-line tool still updates as a single file.
 
 The first time you turn an app down, macOS asks for permission to record system
 audio. ColdSteel needs it to change that app's volume, and does not save or send
