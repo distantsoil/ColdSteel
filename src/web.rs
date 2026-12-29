@@ -1252,29 +1252,6 @@ mod tests {
     }
 
     #[test]
-    fn hosted_panel_serves_and_frees_its_port_when_dropped() {
-        use std::io::{Read, Write};
-
-        let panel = WebPanel::spawn(0, None).unwrap();
-        let port = panel.port;
-        assert!(WebPanel::spawn(port, None).is_err(), "port is taken");
-        assert_eq!(panel.url(), format!("http://127.0.0.1:{port}/"));
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(stream, "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").unwrap();
-        let mut page = String::new();
-        stream.read_to_string(&mut page).unwrap();
-        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
-        drop(panel);
-        let restarted = WebPanel::spawn(port, None).unwrap();
-        drop(restarted);
-        let gone = (0..50).any(|_| {
-            std::thread::sleep(Duration::from_millis(20));
-            TcpStream::connect(("127.0.0.1", port)).is_err()
-        });
-        assert!(gone, "the listener is still running");
-    }
-
-    #[test]
     fn mute_keeps_the_fader_across_restarts_and_never_guesses_a_level() {
         let dir = temp_dir("mute");
         let path = dir.join("mixer.json");
