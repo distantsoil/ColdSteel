@@ -1,4 +1,4 @@
-//! Check GitHub Releases and install a published binary for this platform.
+//! Install a release binary, or the entire signed app for a macOS bundle.
 //!
 //! Headset hardware is not required. Self-update replaces a writable local
 //! binary (for example `~/.local/bin/coldsteel` or a build checkout). Installs
@@ -15,6 +15,9 @@ use minisign_verify::{PublicKey, Signature};
 use serde_json::Value;
 
 use crate::fsutil::home_dir;
+
+#[cfg(target_os = "macos")]
+mod macos;
 
 pub const REPO: &str = "distantsoil/ColdSteel";
 const USER_AGENT: &str = "coldsteel-updater";
@@ -61,11 +64,21 @@ pub fn check() -> Result<ReleaseInfo, String> {
     check_from(&url)
 }
 
-/// Check a GitHub latest-release API URL and resolve the matching binary
-/// checksum from its `SHA256SUMS` asset.
+#[cfg(any(target_os = "macos", test))]
+fn asset_for_exe(mut binary: String, exe: &Path) -> String {
+    if app_bundle(exe).is_some() {
+        binary.push_str(".dmg");
+    }
+    binary
+}
+
+/// Resolve the matching asset and its checksum from a GitHub release.
 pub fn check_from(api_url: &str) -> Result<ReleaseInfo, String> {
+    let asset = asset_name();
+    #[cfg(target_os = "macos")]
+    let asset = asset_for_exe(asset, &env::current_exe().map_err(|e| format!("current exe: {e}"))?);
     let body = http_get(api_url)?;
-    let mut release = parse_release(&body, current_version(), &asset_name())?;
+    let mut release = parse_release(&body, current_version(), &asset)?;
     let sums = http_get(&release.checksum_url).map_err(|e| {
         if e == "no GitHub release is published yet" {
             format!("release {} has no SHA256SUMS asset", release.version)
@@ -96,7 +109,7 @@ pub fn install(release: &ReleaseInfo) -> Result<String, String> {
 }
 
 /// Download, verify and install `release` to `dest`. `restart_service` tries
-/// to restart the mixer user service after replacing the binary.
+/// to restart the mixer user service after installation.
 pub fn install_to(
     release: &ReleaseInfo,
     dest: &Path,
@@ -105,10 +118,14 @@ pub fn install_to(
     if !release.newer {
         return Ok(format!("already on {}", current_version()));
     }
+    #[cfg(target_os = "macos")]
+    if release.asset_name != asset_for_exe(asset_name(), dest) {
+        return Err("release asset does not match the installation".into());
+    }
     let expected = release
         .sha256
         .as_deref()
-        .ok_or_else(|| "release is missing a SHA256SUMS entry for this binary".to_string())?;
+        .ok_or_else(|| "release is missing a SHA256SUMS entry for this asset".to_string())?;
     let cache = cache_dir()?;
     fs::create_dir_all(&cache).map_err(|e| format!("create {}: {e}", cache.display()))?;
     let download = cache.join(&release.asset_name);
@@ -138,31 +155,10 @@ pub fn install_to(
         let _ = fs::remove_file(&signature);
         return Err(e);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&download)
-            .map_err(|e| format!("stat {}: {e}", download.display()))?
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&download, perms)
-            .map_err(|e| format!("chmod {}: {e}", download.display()))?;
-    }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    replace_file(&download, dest)?;
+    let result = install_verified(&download, dest, &release.version);
     let _ = fs::remove_file(&download);
     let _ = fs::remove_file(&signature);
-    if let Some(bundle) = app_bundle(dest) {
-        resign_bundle(bundle).map_err(|e| {
-            format!(
-                "installed {}, but could not re-sign {}: {e}. If ColdSteel does not start again, reinstall it from the DMG",
-                release.version,
-                bundle.display()
-            )
-        })?;
-    }
+    result?;
     if restart_service {
         restart_mixer_service();
     }
@@ -171,6 +167,23 @@ pub fn install_to(
         release.version,
         dest.display()
     ))
+}
+
+fn install_verified(download: &Path, dest: &Path, _version: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = app_bundle(dest) {
+        return macos::install(download, bundle, _version);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(download, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod {}: {e}", download.display()))?;
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    replace_file(download, dest)
 }
 
 pub fn parse_release(body: &str, current: &str, want_asset: &str) -> Result<ReleaseInfo, String> {
@@ -196,7 +209,7 @@ pub fn parse_release(body: &str, current: &str, want_asset: &str) -> Result<Rele
     let asset = assets
         .iter()
         .find(|asset| asset.get("name").and_then(Value::as_str) == Some(want_asset))
-        .ok_or_else(|| format!("release {version} has no {want_asset} binary"))?;
+        .ok_or_else(|| format!("release {version} has no {want_asset} asset"))?;
     let asset_url = asset
         .get("browser_download_url")
         .and_then(Value::as_str)
@@ -318,7 +331,10 @@ fn cache_dir() -> Result<PathBuf, String> {
 fn install_path() -> Result<PathBuf, String> {
     let current = env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     let home = home_dir().ok_or("home directory is not set")?;
-    let writable = dir_writable(current.parent().unwrap_or(Path::new(".")));
+    let target = current.as_path();
+    #[cfg(target_os = "macos")]
+    let target = app_bundle(target).unwrap_or(target);
+    let writable = dir_writable(target.parent().unwrap_or(Path::new(".")));
     install_dest(&current, writable, Path::new(&home))
 }
 
@@ -371,32 +387,13 @@ fn app_bundle(exe: &Path) -> Option<&Path> {
     (inside && bundle.extension()? == "app").then_some(bundle)
 }
 
-/// Replacing the executable breaks the bundle's signature; seal it again ad hoc.
-fn resign_bundle(bundle: &Path) -> Result<(), String> {
-    let output = Command::new("codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(bundle)
-        .output()
-        .map_err(|e| format!("codesign: {e}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "codesign failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
-}
-
 fn dir_writable(dir: &Path) -> bool {
     let probe = dir.join(".coldsteel-write-test");
-    match fs::write(&probe, b"ok") {
-        Ok(()) => {
-            let _ = fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
+    if File::create_new(&probe).is_err() {
+        return false;
     }
+    let _ = fs::remove_file(&probe);
+    true
 }
 
 fn replace_file(src: &Path, dest: &Path) -> Result<(), String> {
@@ -713,6 +710,15 @@ mod tests {
     }
 
     #[test]
+    fn writable_probe_never_overwrites_an_existing_file() {
+        let dir = crate::fsutil::TempDir::new("update-probe");
+        let existing = dir.join(".coldsteel-write-test");
+        fs::write(&existing, b"keep").unwrap();
+        assert!(!dir_writable(&dir));
+        assert_eq!(fs::read(existing).unwrap(), b"keep");
+    }
+
+    #[test]
     fn app_bundle_is_detected_only_around_its_executable() {
         let exe = Path::new("/Applications/ColdSteel.app/Contents/MacOS/coldsteel");
         assert_eq!(app_bundle(exe), Some(Path::new("/Applications/ColdSteel.app")));
@@ -731,33 +737,21 @@ mod tests {
         assert!(err.contains("Applications folder"), "{err}");
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn resign_bundle_restores_the_seal_after_replacing_the_binary() {
-        let dir = std::env::temp_dir().join(format!("coldsteel-update-resign-{}", std::process::id()));
-        let bundle = dir.join("ColdSteel.app");
-        let exe = bundle.join("Contents/MacOS/coldsteel");
-        fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        fs::write(
-            bundle.join("Contents/Info.plist"),
-            include_str!("../packaging/macos/Info.plist"),
-        )
-        .unwrap();
-        let verified = || {
-            Command::new("codesign")
-                .args(["--verify", "--strict"])
-                .arg(&bundle)
-                .status()
-                .unwrap()
-                .success()
-        };
-        fs::copy(env::current_exe().unwrap(), &exe).unwrap();
-        resign_bundle(&bundle).unwrap();
-        assert!(verified());
-        replace_file(&env::current_exe().unwrap(), &exe).unwrap();
-        resign_bundle(&bundle).unwrap();
-        assert!(verified());
-        let _ = fs::remove_dir_all(dir);
+    fn bundled_updates_require_the_dmg_and_never_fall_back_to_the_binary() {
+        let exe = Path::new("/Applications/ColdSteel.app/Contents/MacOS/coldsteel");
+        let cli = Path::new("/usr/local/bin/coldsteel");
+        for arch in ["aarch64", "x86_64"] {
+            let binary = format!("coldsteel-macos-{arch}");
+            let dmg = format!("{binary}.dmg");
+            assert_eq!(asset_for_exe(binary.clone(), cli), binary);
+            assert_eq!(asset_for_exe(binary.clone(), exe), dmg);
+            let body = serde_json::json!({
+                "tag_name": "v1.0.0",
+                "assets": [{"name": binary, "browser_download_url": "https://example.org/bin"}]
+            });
+            assert!(parse_release(&body.to_string(), "0.3.0", &dmg).is_err());
+        }
     }
 
     #[test]

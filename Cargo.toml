@@ -1,6 +1,6 @@
 [package]
 name = "coldsteel"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 authors = ["Mark Crowle-Groves"]
 description = "Linux control and PipeWire mixer for SteelSeries Arctis headsets"
@@ -43,6 +43,7 @@ objc2-core-audio = "0.3"
 objc2-core-audio-types = "0.3"
 objc2-core-foundation = "0.3"
 objc2-foundation = "0.3"
+tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Build ColdSteel.app and ColdSteel.dmg from a compiled binary. Run on macOS.
-# The app is signed ad hoc: there is no Apple Developer ID, so it is not notarized.
+# --release also signs the input CLI in place. Local and CI builds use ad hoc signing.
 set -euo pipefail
 
-if [[ $# -ne 3 ]]; then
-  echo "usage: $0 <binary> <version> <output-dir>" >&2
+if [[ $# -ne 3 && ! ( $# -eq 4 && ${4:-} == --release ) ]]; then
+  echo "usage: $0 <binary> <version> <output-dir> [--release]" >&2
   exit 2
 fi
 binary=$1
@@ -15,6 +15,9 @@ icons=$here/../../assets/linux
 app=$out/ColdSteel.app
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+if [[ ${4:-} == --release ]]; then
+  source "$here/sign.sh"
+fi
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -31,7 +34,11 @@ for size in 16 32 128 256; do
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/coldsteel.icns"
 
-codesign --force --sign - "$app"
+if [[ ${4:-} == --release ]]; then
+  sign_app
+else
+  codesign --force --sign - "$app"
+fi
 
 stage=$work/dmg
 mkdir "$stage"
@@ -40,6 +47,9 @@ ln -s /Applications "$stage/Applications"
 # hdiutil sometimes fails with "Resource busy" on CI machines; try again.
 for attempt in 1 2 3; do
   if hdiutil create -volname ColdSteel -srcfolder "$stage" -format UDZO -ov "$out/ColdSteel.dmg"; then
+    if [[ ${4:-} == --release ]]; then
+      sign_dmg "$out/ColdSteel.dmg"
+    fi
     exit 0
   fi
   echo "hdiutil attempt $attempt failed" >&2

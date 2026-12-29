@@ -181,24 +181,17 @@ jobs:
       - name: macOS app and DMG
         if: runner.os == 'macOS'
         run: |
-          packaging/macos/bundle.sh target/release/coldsteel "$VERSION" target/bundle
+          if bash packaging/macos/bundle.sh target/release/coldsteel "$VERSION" target/bundle --release 2>missing.log; then
+            echo "Release packaging succeeded without signing credentials" >&2
+            exit 1
+          fi
+          grep -q 'Missing release setting: APPLE_CERT_P12_BASE64' missing.log
+          bash packaging/macos/bundle.sh target/release/coldsteel "$VERSION" target/bundle
           mv target/bundle/ColdSteel.dmg "dist/${{ matrix.asset }}.dmg"
       - name: Smoke-test macOS DMG
         if: runner.os == 'macOS'
         shell: bash
-        run: |
-          mnt=$(mktemp -d)
-          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "dist/${{ matrix.asset }}.dmg"
-          trap 'hdiutil detach -force "$mnt"' EXIT
-          app=$mnt/ColdSteel.app
-          test -L "$mnt/Applications"
-          test -s "$app/Contents/Resources/coldsteel.icns"
-          plutil -lint "$app/Contents/Info.plist"
-          codesign --verify --strict --verbose=2 "$app"
-          out=$("$app/Contents/MacOS/coldsteel" --version)
-          echo "$out"
-          [[ "$out" == *"$VERSION"* ]]
-          "$app/Contents/MacOS/coldsteel" devices
+        run: bash packaging/macos/verify.sh "dist/${{ matrix.asset }}" "$VERSION"
 
       - uses: actions/upload-artifact@v4
         with:

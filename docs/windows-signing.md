@@ -1,9 +1,7 @@
 # Windows code signing
 
 Release tags sign `coldsteel.exe`, its uninstaller and its installer with Azure
-Artifact Signing. Until the settings below exist, releases are published
-unsigned with a warning. Once `ARTIFACT_SIGNING_PROFILE` is set, a signing
-problem stops the release.
+Artifact Signing. Missing settings or failed signature checks stop publication.
 
 Every push runs the same steps with a throwaway certificate, so they are tested
 without using the signing quota. A release uses three signatures.
