@@ -4,7 +4,20 @@ set -euo pipefail
 binary=$1
 version=$2
 mnt=$(mktemp -d)
-hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$binary.dmg"
+# Newly created images can still be busy on the macOS runner.
+for attempt in 1 2 3; do
+  if message=$(LC_ALL=C hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$binary.dmg" 2>&1); then
+    break
+  else
+    status=$?
+  fi
+  printf '%s\n' "$message" >&2
+  if [[ $attempt == 3 || ( $message != *'Resource temporarily unavailable'* && $message != *'Resource busy'* ) ]]; then
+    rmdir "$mnt" || true
+    exit "$status"
+  fi
+  sleep "$attempt"
+done
 trap 'hdiutil detach -force "$mnt"' EXIT
 app=$mnt/ColdSteel.app
 test -L "$mnt/Applications"
