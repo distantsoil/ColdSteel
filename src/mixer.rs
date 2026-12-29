@@ -1,7 +1,9 @@
 //! PipeWire mixer graph and the ChatMix/output-volume dial daemon. On Windows
 //! and macOS the same daemon drives per-app volumes through `native::AppMixer`.
 
-use std::collections::{BTreeMap, HashMap};
+#[cfg(any(target_os = "linux", test))]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
@@ -176,10 +178,12 @@ pub fn dial_mode_name(mode: DialMode) -> &'static str {
     }
 }
 
-fn apply_device_dial_mode(device: &ArctisNovaPro, mode: DialMode) -> Result<(), String> {
-    let enabled = mode == DialMode::Chatmix;
-    device.set_chatmix_reporting(enabled)?;
-    device.set_sonar_icon(enabled)
+#[cfg(windows)]
+use crate::native::dial_available;
+
+#[cfg(not(windows))]
+fn dial_available() -> bool {
+    true
 }
 
 fn valid_sink_name(target: &str) -> bool {
@@ -566,7 +570,7 @@ pub fn render_graph(spec: &GraphSpec) -> Result<String, String> {
              {graph}\
              \x20     audio.channels = 1\n\
              \x20     audio.position = [ MONO ]\n\
-             \x20     capture.props = {{ node.name = \"coldsteel_mic_cap\" node.passive = true target.object = \"{mic}\"{rate} }}\n\
+             \x20     capture.props = {{ node.name = \"coldsteel_mic_cap\" node.passive = true node.dont-fallback = true target.object = \"{mic}\"{rate} }}\n\
              \x20     playback.props = {{ node.name = \"coldsteel_mic\" media.class = Audio/Source{rate} }}\n\
              \x20   }}\n\
              \x20 }}\n"
@@ -714,44 +718,46 @@ pub fn is_arctis_source(name: &str) -> bool {
             && (name.contains("SteelSeries_Arctis") || name.contains("Arctis_")))
 }
 
-/// Prefer the Arctis mic, then a real non-ColdSteel default source, then the first source.
+/// A real system default is also how the GUI selects a microphone.
 pub fn pick_input_source(sources: &[String], default: Option<&str>) -> Option<String> {
-    if let Some(arctis) = sources.iter().find(|name| is_arctis_source(name)) {
-        return Some(arctis.clone());
-    }
-    if let Some(default) = default {
-        if !is_monitor_source(default)
-            && !default.starts_with("coldsteel_")
-            && sources.iter().any(|name| name == default)
-        {
-            return Some(default.to_string());
-        }
-    }
-    sources.first().cloned()
+    pick_sticky_input_source(None, None, sources, default)
 }
 
-/// Like [`pick_sticky_output_sink`] for the microphone: keep the current
-/// source if the default is `coldsteel_mic` and no Arctis mic is present.
+/// Once coldsteel_mic is the default, keep its physical input until it disappears.
 pub fn pick_sticky_input_source(
     hardware: Option<&str>,
     current: Option<&str>,
     sources: &[String],
     default: Option<&str>,
 ) -> Option<String> {
-    if let Some(hardware) = hardware {
-        if sources.iter().any(|name| name == hardware) {
-            return Some(hardware.to_string());
-        }
+    input_source(sources, default, current, hardware).map(str::to_owned)
+}
+
+fn input_source<'a>(
+    sources: &'a [String],
+    default: Option<&str>,
+    current: Option<&str>,
+    hardware: Option<&str>,
+) -> Option<&'a str> {
+    let mut real = sources
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !is_monitor_source(name) && valid_sink_name(name));
+    [default, current, hardware]
+        .into_iter()
+        .flatten()
+        .find_map(|candidate| real.clone().find(|name| *name == candidate))
+        .or_else(|| real.clone().find(|name| is_arctis_source(name)))
+        .or_else(|| real.next())
+}
+
+#[cfg(target_os = "linux")]
+fn mic_restore_command<'a>(sources: &'a [String], current: Option<&str>) -> [&'a str; 3] {
+    match input_source(sources, None, current, None) {
+        Some(source) => ["pactl", "set-default-source", source],
+        // WirePlumber settings ID 1 clears only Audio/Source, not sink or video.
+        None => ["wpctl", "clear-default", "1"],
     }
-    if let Some(current) = current {
-        if !is_monitor_source(current)
-            && !current.starts_with("coldsteel_")
-            && sources.iter().any(|name| name == current)
-        {
-            return Some(current.to_string());
-        }
-    }
-    pick_input_source(sources, default)
 }
 
 pub fn detect_input_source() -> Result<Option<String>, String> {
@@ -828,27 +834,50 @@ pub fn parse_playback_streams(inputs: &Value, sinks: &HashMap<u32, String>) -> V
     streams
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn plan_app_route_moves(
-    streams: &[StreamInfo],
-    routes: &BTreeMap<String, String>,
-    seen: &[u32],
-) -> Vec<(u32, String)> {
-    streams
-        .iter()
-        .filter_map(|stream| {
-            let app_key = stream.app_key.as_deref()?;
-            let channel = routes.get(app_key)?;
-            if seen.contains(&stream.index) {
-                return None;
-            }
-            let target = sink_name(channel);
-            if target.is_empty() || stream.sink == target {
-                return None;
-            }
-            Some((stream.index, target))
+#[cfg(any(target_os = "linux", test))]
+type SeenRoutes = HashMap<u32, (String, &'static str)>;
+
+#[cfg(target_os = "linux")]
+fn retain_manual_routes(seen: &mut SeenRoutes, streams: &[StreamInfo]) {
+    // Streams still on their assigned sink must be reattached after its node goes away.
+    seen.retain(|index, (app, sink)| {
+        streams.iter().any(|s| {
+            s.index == *index && s.app_key.as_deref() == Some(app.as_str()) && s.sink != *sink
         })
-        .collect()
+    });
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn route_streams(
+    streams: Vec<StreamInfo>,
+    routes: &BTreeMap<String, String>,
+    seen: &mut SeenRoutes,
+    mut move_to: impl FnMut(u32, &str) -> Result<(), String>,
+) {
+    // Respect manual moves until this app's saved route changes or the stream ends.
+    seen.retain(|index, (app, sink)| {
+        routes.get(app.as_str()).map(String::as_str) == channel_for_sink(sink)
+            && streams.iter().any(|s| {
+                s.index == *index && s.app_key.as_deref() == Some(app.as_str())
+            })
+    });
+    for stream in streams {
+        if seen.contains_key(&stream.index) {
+            continue;
+        }
+        let Some(app) = stream.app_key else { continue };
+        let Some(channel) = routes.get(&app) else { continue };
+        let Some(&(_, sink)) = SINK_NAMES.iter().find(|(key, _)| *key == channel.as_str()) else {
+            continue;
+        };
+        if stream.sink != sink {
+            if let Err(e) = move_to(stream.index, sink) {
+                eprintln!("coldsteel: could not route app stream {} to {sink}: {e}", stream.index);
+                continue;
+            }
+        }
+        seen.insert(stream.index, (app, sink));
+    }
 }
 
 pub fn mixer_mic_source() -> Option<String> {
@@ -1086,11 +1115,13 @@ pub struct CheckState {
     pub sinks: HashMap<String, bool>,
     pub target: Option<String>,
     pub target_volume: Option<u8>,
+    pub target_muted: Option<bool>,
     pub channel_targets: HashMap<String, String>,
     pub default_sink: Option<String>,
     pub config_file: String,
     pub mic_source: Option<String>,
     pub mic_volume: Option<u8>,
+    pub mic_muted: Option<bool>,
     pub sources: Vec<String>,
     pub streams: Vec<StreamInfo>,
 }
@@ -1119,9 +1150,11 @@ pub fn check_state() -> Result<CheckState, String> {
             channel_targets.insert(channel.to_string(), resolved.to_string());
         }
     }
-    let target_volume = target.as_deref().and_then(get_sink_volume);
+    let (target_volume, target_muted) = target.as_deref()
+        .map(|name| crate::native::Endpoint::Output.levels(name)).unwrap_or_default();
     let mic_source = mixer_mic_source();
-    let mic_volume = mic_source.as_deref().and_then(get_source_volume);
+    let (mic_volume, mic_muted) = mic_source.as_deref()
+        .map(|name| crate::native::Endpoint::Mic.levels(name)).unwrap_or_default();
     let mut streams = list_playback_streams().unwrap_or_default();
     if cfg!(not(target_os = "linux")) {
         for stream in &mut streams {
@@ -1137,11 +1170,13 @@ pub fn check_state() -> Result<CheckState, String> {
         sinks: running_channels,
         target,
         target_volume,
+        target_muted,
         channel_targets,
         default_sink: get_default_sink(),
         config_file: state_path.display().to_string(),
         mic_source,
         mic_volume,
+        mic_muted,
         sources: list_sources().unwrap_or_default(),
         streams,
     })
@@ -1282,7 +1317,7 @@ pub struct MixerDaemon {
     target: Option<String>,
     graph_key: Option<String>,
     #[cfg(target_os = "linux")]
-    want_mic: bool,
+    previous_sink: Option<String>,
     #[cfg(target_os = "linux")]
     mic_source: Option<String>,
     device: Option<ArctisNovaPro>,
@@ -1292,12 +1327,13 @@ pub struct MixerDaemon {
     pending: Option<PendingDial>,
     last_dial: Instant,
     last_device_error: String,
+    dial_owned: bool,
     last_reporting_assert: Instant,
     profiles: ProfileWatcher,
     #[cfg(target_os = "linux")]
     upmixed_streams: Vec<u32>,
     #[cfg(target_os = "linux")]
-    seen_streams: Vec<u32>,
+    seen_streams: SeenRoutes,
     last_stream_scan: Instant,
     last_setup_scan: Instant,
     state_meta: Option<(u64, std::time::SystemTime)>,
@@ -1338,7 +1374,7 @@ impl MixerDaemon {
             target: None,
             graph_key: None,
             #[cfg(target_os = "linux")]
-            want_mic: false,
+            previous_sink: None,
             #[cfg(target_os = "linux")]
             mic_source: None,
             device: None,
@@ -1352,12 +1388,13 @@ impl MixerDaemon {
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(Instant::now),
             last_device_error: String::new(),
+            dial_owned: false,
             last_reporting_assert: Instant::now(),
             profiles: ProfileWatcher::new(),
             #[cfg(target_os = "linux")]
             upmixed_streams: Vec::new(),
             #[cfg(target_os = "linux")]
-            seen_streams: Vec::new(),
+            seen_streams: HashMap::new(),
             last_stream_scan: Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(Instant::now),
@@ -1408,39 +1445,57 @@ impl MixerDaemon {
     }
 
     #[cfg(target_os = "linux")]
-    fn desired_graph(&self, state: &MixerState) -> Result<GraphSpec, String> {
-        let fallback = self.desired_target(state)?;
-        let mut resolved = state.clone();
-        if self.target_override.is_some() {
-            resolved.target = Some(fallback.clone());
-            resolved.channel_targets = Default::default();
-        }
-        let mut spec = GraphSpec::from_state(&resolved, &fallback)?;
-        let hardware_mic = detect_hardware_source().ok().flatten();
-        let sources = list_sources().unwrap_or_default();
-        let default_mic = get_default_source();
+    fn sync_graph(&mut self) -> Result<bool, String> {
+        let master = self.desired_target(&self.state)?;
+        let mut spec = if self.target_override.is_some() {
+            let mut state = self.state.clone();
+            state.target = Some(master.clone());
+            state.channel_targets = Default::default();
+            GraphSpec::from_state(&state, &master)?
+        } else {
+            GraphSpec::from_state(&self.state, &master)?
+        };
+        // Resolve once, before tearing down virtual nodes changes the system defaults.
         spec.mic_source = pick_sticky_input_source(
-            hardware_mic.as_deref(),
+            None,
             self.mic_source.as_deref(),
-            &sources,
-            default_mic.as_deref(),
+            &list_sources()?,
+            get_default_source().as_deref(),
         );
         spec.sofa_path = find_hrtf_path();
-        Ok(spec)
-    }
-
-    /// Identity of the audio setup `state` asks for; a change rebuilds it.
-    fn desired_key(&self, state: &MixerState) -> Result<String, String> {
-        #[cfg(target_os = "linux")]
-        return render_graph(&self.desired_graph(state)?);
-        #[cfg(not(target_os = "linux"))]
-        return self.desired_target(state);
+        self.install_graph(master, spec)
     }
 
     #[cfg(target_os = "linux")]
-    fn start_graph(&mut self) -> Result<(), String> {
+    fn graph_default(&mut self, current: Option<&str>, spec: &GraphSpec) -> Option<String> {
+        let current = current?;
+        if channel_for_sink(current).is_some() {
+            return Some(current.to_owned());
+        }
+        // Only take over on first start. A physical default during a rebuild is a user choice.
+        if self.target.is_none() && current == spec.targets[0] {
+            self.previous_sink = Some(current.to_owned());
+            return Some(sink_name("game"));
+        }
+        self.previous_sink = None;
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn restore_sink(&self, current: Option<&str>) -> Option<&str> {
+        channel_for_sink(current?)?;
+        self.previous_sink.as_deref()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn install_graph(&mut self, master: String, spec: GraphSpec) -> Result<bool, String> {
+        let config = render_graph(&spec)?;
+        if self.graph_key.as_ref() == Some(&config) {
+            // All four channels can override the master, leaving the graph identical.
+            self.target = Some(master);
+            return Ok(false);
+        }
         require_commands()?;
-        let spec = self.desired_graph(&self.state)?;
         if spec.sofa_path.is_none()
             && spec
                 .fx
@@ -1460,11 +1515,26 @@ impl MixerDaemon {
                 "mic noise suppression requested but librnnoise_ladspa.so was not found; using EQ-only mic graph",
             );
         }
-        let target = spec.targets[0].clone();
-        let config = render_graph(&spec)?;
         write_atomic(&self.conf_path, config.as_bytes())?;
-        self.want_mic = spec.mic_source.is_some();
-        self.mic_source = spec.mic_source.clone();
+        if !self.seen_streams.is_empty() {
+            match list_playback_streams() {
+                Ok(streams) => retain_manual_routes(&mut self.seen_streams, &streams),
+                Err(e) => self.log(format!("could not check app routes before rebuild: {e}")),
+            }
+        }
+        let before = get_default_sink();
+        let default = self.graph_default(before.as_deref(), &spec);
+        let replacing = self.child.is_some();
+        if replacing {
+            self.log("rebuilding mixer graph for routing or audio profile change");
+        }
+        self.stop_graph();
+        let expected = if replacing && default.is_some() {
+            self.previous_sink.clone().or_else(get_default_sink)
+        } else {
+            before
+        };
+        self.mic_source = spec.mic_source;
         let mut command = Command::new("pipewire");
         command
             .args(["-c", &self.conf_path.to_string_lossy()])
@@ -1493,35 +1563,29 @@ impl MixerDaemon {
             return Err(e);
         }
         self.graph_key = Some(config);
-        self.target = Some(target.clone());
-        let current_default = get_default_sink();
-        let ours = current_default
-            .as_deref()
-            .map(|name| SINK_NAMES.iter().any(|(_, sink)| *sink == name))
-            .unwrap_or(false);
-        if current_default.is_none()
-            || spec.targets.iter().any(|sink| current_default.as_deref() == Some(sink.as_str()))
-            || ours
-        {
-            if let Err(e) = set_default_sink(&sink_name("game")) {
-                self.log(format!("could not set default sink: {e}"));
+        self.target = Some(master);
+        self.upmixed_streams.clear();
+        if let Some(sink) = default {
+            let now = get_default_sink();
+            if now == expected && now.as_ref() != Some(&sink) {
+                if let Err(e) = set_default_sink(&sink) {
+                    self.previous_sink = None;
+                    self.log(format!("could not set default sink: {e}"));
+                }
+            } else if now.as_ref() != Some(&sink) {
+                self.previous_sink = None;
             }
         }
-        if self.want_mic {
-            let current_source = get_default_source();
-            let take_mic = current_source
-                .as_deref()
-                .map(|name| {
-                    name == "coldsteel_mic" || Some(name) == self.mic_source.as_deref()
-                })
-                .unwrap_or(true);
-            if take_mic {
+        if let Some(mic) = &self.mic_source {
+            if get_default_source().as_ref() == Some(mic) {
                 if let Err(e) = set_default_source("coldsteel_mic") {
                     self.log(format!("could not set default microphone: {e}"));
                 }
             }
+        } else if !replacing {
+            self.restore_mic();
         }
-        Ok(())
+        Ok(true)
     }
 
     #[cfg(target_os = "linux")]
@@ -1529,7 +1593,7 @@ impl MixerDaemon {
         let deadline = Instant::now() + Duration::from_secs(6);
         let mut wanted: Vec<String> = CHANNELS.iter().map(|c| out_name(c)).collect();
         wanted.extend(CHANNELS.iter().map(|c| sink_name(c)));
-        if self.want_mic {
+        if self.mic_source.is_some() {
             wanted.push("coldsteel_mic".into());
         }
         while Instant::now() < deadline {
@@ -1592,48 +1656,29 @@ impl MixerDaemon {
     }
 
     #[cfg(target_os = "linux")]
-    fn stop_graph(&mut self, restore_default: bool) {
-        self.graph_key = None;
-        if self.child.is_none() {
+    fn restore_mic(&self) {
+        if get_default_source().as_deref() != Some("coldsteel_mic") {
             return;
         }
-        if restore_default {
-            if let (Some(default), Some(target)) = (get_default_sink(), &self.target) {
-                if SINK_NAMES.iter().any(|(_, sink)| *sink == default) {
-                    if let Err(e) = set_default_sink(target) {
-                        self.log(format!("could not restore default sink: {e}"));
-                    }
-                }
-            }
-            if get_default_source().as_deref() == Some("coldsteel_mic") {
-                if let Some(mic) = self.mic_source.clone().filter(|mic| source_present(mic)) {
-                    if let Err(e) = set_default_source(&mic) {
-                        self.log(format!("could not restore default microphone: {e}"));
-                    }
-                }
-            }
-        }
-        if let Some(mut child) = self.child.take() {
-            self.terminate_child(&mut child);
+        let restored = list_sources().and_then(|sources| {
+            run_ok(&mic_restore_command(&sources, self.mic_source.as_deref()))
+        });
+        if let Err(e) = restored {
+            self.log(format!("could not restore default microphone: {e}"));
         }
     }
 
     #[cfg(target_os = "linux")]
-    fn restart_graph(&mut self) -> Result<(), String> {
-        let owned_default = get_default_sink()
-            .filter(|name| SINK_NAMES.iter().any(|(_, sink)| sink == name));
-        self.stop_graph(false);
-        let result = self.start_graph();
-        result?;
-        if let Some(default_sink) = owned_default {
-            if let Err(e) = set_default_sink(&default_sink) {
-                self.log(format!("could not restore default sink after restart: {e}"));
+    fn stop_graph(&mut self) {
+        self.graph_key = None;
+        let Some(mut child) = self.child.take() else { return };
+        if let Some(sink) = self.restore_sink(get_default_sink().as_deref()) {
+            if let Err(e) = set_default_sink(sink) {
+                self.log(format!("could not restore default sink: {e}"));
             }
         }
-        self.apply_channels(&CHANNELS);
-        self.upmixed_streams.clear();
-        self.seen_streams.clear();
-        Ok(())
+        self.restore_mic();
+        self.terminate_child(&mut child);
     }
 
     #[cfg(target_os = "linux")]
@@ -1652,10 +1697,9 @@ impl MixerDaemon {
             return;
         }
         for channel in channels {
-            let Some(percent) = self.state.channels.get(channel) else {
+            let Some(percent) = effective_volume(&self.state, channel) else {
                 continue;
             };
-            let percent = percent.clamp(0, 100) as u8;
             for attempt in 0..2 {
                 let mut node = self.ids.get(&out_name(channel)).copied();
                 if node.is_none() {
@@ -1764,34 +1808,45 @@ impl MixerDaemon {
             self.upmixed_streams.clear();
         }
         if routes {
-            let streams = parse_playback_streams(&inputs, &sinks);
-            let live: Vec<u32> = streams
-                .iter()
-                .filter(|stream| {
-                    stream
-                        .app_key
-                        .as_deref()
-                        .map(|key| self.state.app_routes.contains_key(key))
-                        .unwrap_or(false)
-                })
-                .map(|stream| stream.index)
-                .collect();
-            let moves = plan_app_route_moves(&streams, &self.state.app_routes, &self.seen_streams);
-            for (index, target) in moves {
-                match move_stream(index, &target) {
-                    Ok(()) => self.seen_streams.push(index),
-                    Err(e) => self.log(format!(
-                        "could not route app stream {index} to {target}: {e}"
-                    )),
-                }
-            }
-            self.seen_streams.retain(|index| live.contains(index));
+            route_streams(
+                parse_playback_streams(&inputs, &sinks),
+                &self.state.app_routes,
+                &mut self.seen_streams,
+                move_stream,
+            );
         } else {
             self.seen_streams.clear();
         }
     }
 
+    fn sync_dial(&mut self, available: bool) -> Result<(), String> {
+        self.last_reporting_assert = Instant::now();
+        if !available {
+            self.dial_owned = false;
+            self.pending = None;
+            return Ok(());
+        }
+        let device = self.device.as_ref().expect("connected base station");
+        let enabled = self.state.dial_mode == DialMode::Chatmix;
+        device.set_chatmix_reporting(enabled)?;
+        self.dial_owned = true;
+        device.set_sonar_icon(enabled)
+    }
+
+    fn release_dial(&mut self, available: bool) {
+        // GG can start between our last periodic check and shutdown.
+        if let Some(device) = self.device.take() {
+            if self.dial_owned && available {
+                let _ = device.set_chatmix_reporting(false);
+                let _ = device.set_sonar_icon(false);
+            }
+        }
+    }
+
     fn handle_device_event(&mut self, event: Event) {
+        if !self.dial_owned {
+            return;
+        }
         // The base-station dial button switches the hardware between
         // ChatMix and volume locally. Handle whichever dial event
         // arrives (07 45 = ChatMix, 07 25 = attenuation) regardless
@@ -1837,6 +1892,8 @@ impl MixerDaemon {
         self.log(format!("base station disconnected: {message}"));
         self.publish_device_cache(None, Some(message));
         self.device = None;
+        self.dial_owned = false;
+        self.pending = None;
         self.next_device_open = now + DEVICE_RETRY;
     }
 
@@ -1848,19 +1905,17 @@ impl MixerDaemon {
             }
             match ArctisNovaPro::open() {
                 Ok(device) => {
-                    if let Err(e) = apply_device_dial_mode(&device, self.state.dial_mode) {
-                        self.next_device_open = now + DEVICE_RETRY;
-                        self.publish_device_cache(None, Some(&e));
-                        self.log_device_error(e);
+                    self.device = Some(device);
+                    if let Err(e) = self.sync_dial(dial_available()) {
+                        self.device_lost(&e, now);
                         return;
                     }
-                    self.device = Some(device);
                     self.last_device_error.clear();
-                    self.last_reporting_assert = Instant::now();
                     self.last_device_query = now
                         .checked_sub(DEVICE_CACHE_INTERVAL)
                         .unwrap_or(now);
                     self.log(match self.state.dial_mode {
+                        _ if !self.dial_owned => "base station connected; leaving the dial to SteelSeries GG",
                         DialMode::Chatmix => "base station connected; ChatMix dial and button toggle active",
                         DialMode::Volume => "base station connected; dial controls output volume",
                     });
@@ -1934,22 +1989,14 @@ impl MixerDaemon {
                 }
             }
         }
-        // Keep the base station's reporting mode owned by the daemon even if
-        // `chatmix on/off` or the web toggle touched it while we were running.
-        if self.device.is_some() && self.last_reporting_assert.elapsed() >= REPORTING_REASSERT {
-            let mode = self.state.dial_mode;
-            let result = {
-                let device = self.device.as_ref().expect("device just opened");
-                apply_device_dial_mode(device, mode)
-            };
-            match result {
-                Ok(()) => self.last_reporting_assert = Instant::now(),
-                Err(e) => self.device_lost(&e, now),
+        if self.last_reporting_assert.elapsed() >= REPORTING_REASSERT {
+            if let Err(e) = self.sync_dial(dial_available()) {
+                self.device_lost(&e, now);
             }
         }
     }
 
-    fn flush_dial(&mut self) {
+    fn flush_dial(&mut self, set_volume: impl FnOnce(&str, u8) -> Result<(), String>) {
         let Some(pending) = self.pending.take() else {
             return;
         };
@@ -1979,8 +2026,8 @@ impl MixerDaemon {
             }
             PendingDial::Volume { raw } => {
                 let percent = volume_percent_from_attenuation(raw);
-                if let Some(target) = self.target.clone() {
-                    if let Err(e) = set_sink_volume(&target, percent) {
+                if let Some(target) = &self.target {
+                    if let Err(e) = set_volume(target, percent) {
                         self.log(format!("could not set output volume: {e}"));
                     }
                 }
@@ -2005,13 +2052,10 @@ impl MixerDaemon {
             return;
         }
         self.last_setup_scan = Instant::now();
-        if let Ok(key) = self.desired_key(&self.state) {
-            if self.graph_key.as_deref() != Some(key.as_str()) {
-                self.log("rebuilding mixer graph for hardware or plugin change");
-                if let Err(e) = self.restart_graph() {
-                    self.log(format!("graph rebuild failed: {e}"));
-                }
-            }
+        match self.sync_graph() {
+            Ok(true) => self.apply_channels(&CHANNELS),
+            Ok(false) => {}
+            Err(e) => self.log(format!("could not refresh mixer graph: {e}")),
         }
     }
 
@@ -2023,6 +2067,7 @@ impl MixerDaemon {
                 .map(|modified| (meta.len(), modified)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.state_meta = None;
+                self.setup_scan_if_due();
                 return;
             }
             Err(e) => {
@@ -2038,6 +2083,7 @@ impl MixerDaemon {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.state_meta = None;
+                self.setup_scan_if_due();
                 return;
             }
             Err(e) => {
@@ -2064,10 +2110,9 @@ impl MixerDaemon {
         let old_state = std::mem::replace(&mut self.state, new_state);
         let old_mode = old_state.dial_mode;
         if self.state.dial_mode != old_mode {
-            if let Some(device) = &self.device {
-                match apply_device_dial_mode(device, self.state.dial_mode) {
-                    Ok(()) => self.last_reporting_assert = Instant::now(),
-                    Err(e) => self.log(format!("could not change dial reporting: {e}")),
+            if self.device.is_some() {
+                if let Err(e) = self.sync_dial(dial_available()) {
+                    self.log(format!("could not change dial reporting: {e}"));
                 }
             }
             self.pending = None;
@@ -2077,23 +2122,14 @@ impl MixerDaemon {
             ));
         }
         if !graph_fields_differ(&old_state, &self.state) && self.graph_key.is_some() {
-            if old_state.channels != self.state.channels {
+            if old_state.channels != self.state.channels || old_state.muted_channels != self.state.muted_channels {
                 self.apply_channels(&CHANNELS);
             }
             return;
         }
-        match self.desired_key(&self.state) {
-            Ok(key) => {
-                if self.graph_key.as_deref() != Some(key.as_str()) {
-                    self.log("rebuilding mixer graph for routing or audio profile change");
-                    if let Err(e) = self.restart_graph() {
-                        self.log(format!("graph rebuild failed: {e}"));
-                    }
-                } else {
-                    self.apply_channels(&CHANNELS);
-                }
-            }
-            Err(e) => self.log(format!("mixer target invalid: {e}")),
+        match self.sync_graph() {
+            Ok(_) => self.apply_channels(&CHANNELS),
+            Err(e) => self.log(format!("could not refresh mixer graph: {e}")),
         }
     }
 
@@ -2115,12 +2151,19 @@ impl MixerDaemon {
         self.run_until(crate::stop::on_terminate())
     }
 
-    pub fn run_until(mut self, stop: &AtomicBool) -> Result<(), String> {
-        use std::io::Write;
-
+    pub fn run_until(self, stop: &AtomicBool) -> Result<(), String> {
         let mut lock_file = open_daemon_lock()?;
         if lock_file.try_lock().is_err() {
             return Err("another ColdSteel mixer daemon is already running".into());
+        }
+        self.run_locked(stop, &mut lock_file)
+    }
+
+    fn run_locked(mut self, stop: &AtomicBool, lock_file: &mut fs::File) -> Result<(), String> {
+        use std::io::Write;
+
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
         }
         let _ = lock_file.set_len(0);
         let _ = writeln!(lock_file, "{}", std::process::id());
@@ -2133,11 +2176,8 @@ impl MixerDaemon {
         for line in self.profiles.finish(&self.state_path) {
             self.log(line);
         }
-        if let Some(device) = self.device.take() {
-            let _ = device.set_chatmix_reporting(false);
-            let _ = device.set_sonar_icon(false);
-        }
-        self.stop_graph(true);
+        self.release_dial(dial_available());
+        self.stop_graph();
         result
     }
 
@@ -2145,7 +2185,12 @@ impl MixerDaemon {
         // Never publish an "offline" cache before the graph is even up;
         // drop any stale snapshot from a previous daemon instead.
         remove_device_cache(&self.cache_path);
-        self.start_graph()?;
+        #[cfg(target_os = "linux")]
+        self.sync_graph()?;
+        #[cfg(not(target_os = "linux"))]
+        if let Err(e) = self.sync_graph() {
+            self.log(e);
+        }
         self.apply_channels(&CHANNELS);
         self.log(format!(
             "mixer running: {}; channels {}; dial {}; profile watch on",
@@ -2161,7 +2206,7 @@ impl MixerDaemon {
             self.poll_device();
             self.poll_profiles();
             self.poll_state_file();
-            self.flush_dial();
+            self.flush_dial(set_sink_volume);
             self.scan_streams();
             #[cfg(target_os = "linux")]
             self.check_child()?;
@@ -2176,38 +2221,33 @@ impl MixerDaemon {
 impl MixerDaemon {
     /// A missing device or engine is not fatal: the dial, setups and output
     /// volume still work, and `setup_scan_if_due` retries when devices change.
-    fn start_graph(&mut self) -> Result<(), String> {
-        let target = match self.desired_target(&self.state) {
-            Ok(target) => target,
-            Err(e) => {
-                self.log(e);
-                return Ok(());
-            }
-        };
+    fn sync_graph(&mut self) -> Result<bool, String> {
+        let target = self.desired_target(&self.state)?;
+        if self.graph_key.as_ref() == Some(&target) {
+            return Ok(false);
+        }
+        self.stop_graph();
         self.graph_key = Some(target.clone());
         match crate::native::AppMixer::start(&target) {
             Ok(engine) => self.engine = Some(engine),
             Err(e) => self.log(format!("per-app volume is unavailable: {e}")),
         }
         self.target = Some(target);
-        Ok(())
+        Ok(true)
     }
 
-    fn stop_graph(&mut self, _restore_default: bool) {
+    fn stop_graph(&mut self) {
         self.graph_key = None;
         self.engine = None;
     }
 
-    fn restart_graph(&mut self) -> Result<(), String> {
-        self.stop_graph(false);
-        self.start_graph()?;
-        self.apply_channels(&CHANNELS);
-        Ok(())
-    }
-
     fn apply_channels(&mut self, _channels: &[&str]) {
-        let faders = app_faders(&self.state);
-        if let Some(Err(e)) = self.engine.as_mut().map(|engine| engine.apply(&faders)) {
+        let Some(engine) = self.engine.as_mut() else { return };
+        #[cfg(windows)]
+        let result = engine.apply(&self.state);
+        #[cfg(target_os = "macos")]
+        let result = engine.apply(&app_faders(&self.state));
+        if let Err(e) = result {
             self.log(format!("could not set app volumes: {e}"));
         }
     }
@@ -2221,14 +2261,20 @@ impl MixerDaemon {
     }
 }
 
-/// Fader position (0..=100) for every routed app.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg(any(not(windows), test))]
+fn effective_volume(state: &MixerState, channel: &str) -> Option<u8> {
+    let level = state.channels.get(channel)?;
+    Some(if state.muted_channels.contains(channel) { 0 } else { level.clamp(0, 100) as u8 })
+}
+
+/// Effective gain for each Core Audio tap.
+#[cfg(any(target_os = "macos", test))]
 fn app_faders(state: &MixerState) -> HashMap<String, u8> {
     state
         .app_routes
         .iter()
         .filter_map(|(app, channel)| {
-            let percent = state.channels.get(channel)?.clamp(0, 100) as u8;
+            let percent = effective_volume(state, channel)?;
             Some((app.clone(), percent))
         })
         .collect()
@@ -2244,8 +2290,23 @@ impl Drop for MixerDaemon {
     }
 }
 
-/// Runs the daemon on a thread inside the desktop app until dropped. If a
-/// separate `mix run` already holds the lock, that one stays in charge.
+#[cfg(any(not(target_os = "linux"), test))]
+fn wait_for_daemon_lock(
+    file: fs::File,
+    stop: &AtomicBool,
+    mut wait: impl FnMut(),
+) -> Result<Option<fs::File>, String> {
+    while !stop.load(Ordering::Relaxed) {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => wait(),
+            Err(e) => return Err(format!("could not lock mixer: {e}")),
+        }
+    }
+    Ok(None)
+}
+
+/// Host the mixer until dropped, taking over when another daemon exits.
 #[cfg(not(target_os = "linux"))]
 pub struct HostedMixer {
     stop: &'static AtomicBool,
@@ -2262,11 +2323,22 @@ impl HostedMixer {
         #[cfg(windows)]
         crate::native::on_console_close(stop);
         let thread = thread::spawn(move || {
-            if let Err(e) = MixerDaemon::new(None, None, None).run_until(stop) {
+            if let Err(e) = Self::run(stop) {
                 eprintln!("coldsteel: {e}");
             }
         });
         Self { stop, thread: Some(thread) }
+    }
+
+    fn run(stop: &AtomicBool) -> Result<(), String> {
+        let lock = wait_for_daemon_lock(open_daemon_lock()?, stop, || {
+            thread::park_timeout(Duration::from_secs(1));
+        })?;
+        if let Some(mut lock) = lock {
+            // Load the latest state only after the previous daemon has finished restoring it.
+            MixerDaemon::new(None, None, None).run_locked(stop, &mut lock)?;
+        }
+        Ok(())
     }
 }
 
@@ -2275,6 +2347,7 @@ impl Drop for HostedMixer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
             let _ = thread.join();
         }
     }
@@ -2302,6 +2375,12 @@ mod tests {
         let faders = app_faders(&state);
         assert_eq!(faders.len(), 1);
         assert_eq!(faders["Discord.exe"], 40);
+        state.muted_channels.insert("chat".into());
+        assert_eq!(app_faders(&state)["Discord.exe"], 0);
+        state.channels.chat = 5;
+        assert_eq!(app_faders(&state)["Discord.exe"], 0);
+        state.muted_channels.clear();
+        assert_eq!(app_faders(&state)["Discord.exe"], 5);
     }
 
     use crate::config::{save_mixer_state, Channels, MixerState};
@@ -2465,10 +2544,10 @@ mod tests {
         let usb = "alsa_input.usb-OtherMic-00.analog-stereo".to_string();
         let arctis =
             "alsa_input.usb-SteelSeries_Arctis_Nova_Pro_Wireless-00.mono-fallback".to_string();
-        // Arctis mic wins over the default source.
+        // A selected microphone wins even when an Arctis is attached.
         assert_eq!(
             pick_input_source(&[usb.clone(), arctis.clone()], Some(&usb)),
-            Some(arctis.clone())
+            Some(usb.clone())
         );
         // No Arctis mic: a real default source is preferred over the first source.
         assert_eq!(
@@ -2539,8 +2618,72 @@ mod tests {
                 &[usb.clone(), arctis_mic.clone()],
                 Some("coldsteel_mic"),
             ),
-            Some(arctis_mic.clone())
+            Some(usb.clone())
         );
+        let sources = [arctis_mic.clone(), usb.clone(), internal.clone()];
+        for previous in [&arctis_mic, &internal] {
+            assert_eq!(
+                pick_sticky_input_source(Some(&arctis_mic), Some(previous), &sources, Some(&usb)),
+                Some(usb.clone())
+            );
+        }
+        let remaining = ["coldsteel_mic".into(), "output.monitor".into(), arctis_mic.clone()];
+        assert_eq!(
+            pick_sticky_input_source(Some(&arctis_mic), Some(&usb), &remaining, Some("coldsteel_mic")),
+            Some(arctis_mic)
+        );
+        assert_eq!(
+            pick_sticky_input_source(None, Some(&usb), &remaining[..2], Some("coldsteel_mic")),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn microphone_restoration_after_unplug_never_uses_a_monitor_or_virtual_source() {
+        let sources = ["speakers.monitor".into(), "coldsteel_mic".into(), "usb".into()];
+        assert_eq!(mic_restore_command(&sources, Some("gone")), ["pactl", "set-default-source", "usb"]);
+        assert_eq!(mic_restore_command(&sources[..2], Some("gone")), ["wpctl", "clear-default", "1"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_game_can_take_the_default_and_rebuild_preserves_the_original() {
+        let dir = temp_dir("default-sink");
+        let mut daemon = MixerDaemon::new(Some(dir.join("mixer.json")), None, None);
+        daemon.cache_path = dir.join("device-cache.json");
+        daemon.state.channel_targets.game = Some("speakers".into());
+        let spec = GraphSpec::from_state(&daemon.state, "headset").unwrap();
+        assert_eq!(daemon.graph_default(Some("headset"), &spec), None);
+        assert_eq!(daemon.graph_default(None, &spec), None);
+        assert_eq!(daemon.graph_default(Some("speakers"), &spec).as_deref(), Some("coldsteel_game"));
+
+        daemon.target = Some("headset".into());
+        let next = GraphSpec::uniform("hdmi").unwrap();
+        assert_eq!(daemon.graph_default(Some("coldsteel_game"), &next).as_deref(), Some("coldsteel_game"));
+        assert_eq!(daemon.restore_sink(Some("coldsteel_game")), Some("speakers"));
+        assert_eq!(daemon.restore_sink(Some("headset")), None);
+        assert_eq!(daemon.graph_default(Some("hdmi"), &next), None);
+        assert_eq!(daemon.restore_sink(Some("coldsteel_game")), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dial_tracks_a_master_change_with_all_channels_overridden() {
+        let dir = temp_dir("dial-master");
+        let mut daemon = MixerDaemon::new(Some(dir.join("mixer.json")), None, None);
+        daemon.cache_path = dir.join("device-cache.json");
+        let graph = GraphSpec::uniform("speakers").unwrap();
+        daemon.graph_key = Some(render_graph(&graph).unwrap());
+        daemon.target = Some("old-master".into());
+        assert!(!daemon.install_graph("headset".into(), graph).unwrap());
+        daemon.pending = Some(PendingDial::Volume { raw: 28 });
+        let mut write = None;
+        daemon.flush_dial(|sink, percent| {
+            write = Some((sink.to_string(), percent));
+            Ok(())
+        });
+        assert_eq!(write, Some(("headset".into(), 50)));
     }
 
     #[test]
@@ -2603,9 +2746,32 @@ mod tests {
         assert_eq!(channel_for_sink("coldsteel_chat"), Some("chat"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn app_route_plan_moves_matching_streams_once() {
-        let routes = BTreeMap::from([
+    fn graph_rebuild_reconnects_assigned_streams_but_keeps_manual_moves() {
+        let routes = BTreeMap::from([("music".to_owned(), "media".to_owned())]);
+        let mut seen = SeenRoutes::new();
+        let inputs = json!([
+            {"index": 1, "sink": 10, "properties": {"application.name": "music"}},
+            {"index": 2, "sink": 10, "properties": {"application.name": "music"}}
+        ]);
+        let sinks = HashMap::from([(10, "coldsteel_media".into())]);
+        let mut streams = parse_playback_streams(&inputs, &sinks);
+        route_streams(streams.clone(), &routes, &mut seen, |_, _| panic!("already routed"));
+        streams[1].sink = "speakers".into();
+        retain_manual_routes(&mut seen, &streams);
+        streams[0].sink = "speakers".into();
+        let mut moves = Vec::new();
+        route_streams(streams, &routes, &mut seen, |index, _| {
+            moves.push(index);
+            Ok(())
+        });
+        assert_eq!(moves, [1]);
+    }
+
+    #[test]
+    fn saved_route_changes_only_move_affected_apps_and_retry_failures() {
+        let mut routes = BTreeMap::from([
             ("firefox".to_string(), "game".to_string()),
             ("Spotify".to_string(), "media".to_string()),
         ]);
@@ -2639,17 +2805,29 @@ mod tests {
                 app_key: None,
             },
         ];
+        let mut seen = HashMap::new();
+        let mut scan = |streams, routes: &BTreeMap<_, _>, fail| {
+            let mut moves = Vec::new();
+            route_streams(streams, routes, &mut seen, |index, sink| {
+                moves.push((index, sink.to_string()));
+                if fail { Err("busy".into()) } else { Ok(()) }
+            });
+            moves
+        };
         assert_eq!(
-            plan_app_route_moves(&streams, &routes, &[]),
-            vec![
-                (2, "coldsteel_game".to_string()),
-                (6, "coldsteel_media".to_string())
-            ]
+            scan(streams.clone(), &routes, false),
+            [(2, "coldsteel_game".to_string()), (6, "coldsteel_media".to_string())]
         );
-        assert_eq!(
-            plan_app_route_moves(&streams, &routes, &[2]),
-            vec![(6, "coldsteel_media".to_string())]
-        );
+        // Spotify's manual move back to Chat is unrelated to Firefox's new rule.
+        routes.insert("firefox".into(), "chat".into());
+        let changed = [(2, "coldsteel_chat".to_string()), (5, "coldsteel_chat".to_string())];
+        assert_eq!(scan(streams.clone(), &routes, true), changed);
+        assert_eq!(scan(streams.clone(), &routes, false), changed);
+        assert!(scan(streams.clone(), &routes, false).is_empty());
+        routes.remove("firefox");
+        assert!(scan(streams.clone(), &routes, false).is_empty());
+        routes.insert("firefox".into(), "chat".into());
+        assert_eq!(scan(streams, &routes, false), changed);
     }
 
     #[test]
@@ -2835,6 +3013,86 @@ mod tests {
     }
 
     #[test]
+    fn hosted_lock_wait_is_cancellable_and_takes_over_only_after_release() {
+        let dir = temp_dir("hosted-lock");
+        let path = dir.join("mixer.lock");
+        let open = || open_lock_file(&path).unwrap();
+        let owner = open();
+        owner.try_lock().unwrap();
+        let stop = AtomicBool::new(false);
+        let cancelled = wait_for_daemon_lock(open(), &stop, || stop.store(true, Ordering::Relaxed));
+        assert!(cancelled.unwrap().is_none());
+        stop.store(false, Ordering::Relaxed);
+        let mut owner = Some(owner);
+        let acquired = wait_for_daemon_lock(open(), &stop, || drop(owner.take().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert!(owner.is_none());
+        assert!(matches!(open().try_lock(), Err(fs::TryLockError::WouldBlock)));
+        drop(acquired);
+        open().try_lock().unwrap();
+    }
+
+    #[test]
+    fn gg_handoff_leaves_the_dial_and_icon_alone() {
+        use crate::device::tests::{test_device, MockTransport};
+
+        let mock = MockTransport::new();
+        let writes = mock.shared_writes();
+        let (dir, device) = test_device(mock);
+        let mut daemon = MixerDaemon::new(Some(dir.join("mixer.json")), None, None);
+        daemon.device = Some(device);
+        daemon.state.dial_mode = DialMode::Chatmix;
+
+        // Starting beside GG, including a mode change, must not change the hardware.
+        daemon.sync_dial(false).unwrap();
+        daemon.state.dial_mode = DialMode::Volume;
+        daemon.sync_dial(false).unwrap();
+        daemon.handle_device_event(Event::Volume { raw: 10 });
+        assert!(daemon.pending.is_none());
+        assert!(writes.lock().unwrap().is_empty());
+
+        // GG exits; ColdSteel can take over. A later GG start cancels queued input.
+        daemon.state.dial_mode = DialMode::Chatmix;
+        daemon.sync_dial(true).unwrap();
+        daemon.handle_device_event(Event::ChatMix { game: 48, chat: 100 });
+        assert!(daemon.pending.is_some());
+        daemon.sync_dial(false).unwrap();
+        assert!(daemon.pending.is_none());
+        daemon.handle_device_event(Event::ChatMix { game: 30, chat: 100 });
+        assert!(daemon.pending.is_none());
+        daemon.release_dial(true);
+        let frames = writes.lock().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0][..3], [0x06, 0x49, 1]);
+        assert_eq!(frames[1][..3], [0x06, 0x8d, 1]);
+    }
+
+    #[test]
+    fn exit_rechecks_gg_before_clearing_owned_dial_modes() {
+        use crate::device::tests::{test_device, MockTransport};
+
+        for available_at_exit in [false, true] {
+            let mock = MockTransport::new();
+            let writes = mock.shared_writes();
+            let (dir, device) = test_device(mock);
+            let mut daemon = MixerDaemon::new(Some(dir.join("mixer.json")), None, None);
+            daemon.device = Some(device);
+            daemon.sync_dial(true).unwrap();
+            writes.lock().unwrap().clear();
+            daemon.release_dial(available_at_exit);
+            let frames = writes.lock().unwrap();
+            if available_at_exit {
+                assert_eq!(frames.len(), 2);
+                assert_eq!(frames[0][..3], [0x06, 0x49, 0]);
+                assert_eq!(frames[1][..3], [0x06, 0x8d, 0]);
+            } else {
+                assert!(frames.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn flush_dial_preserves_concurrent_edits() {
         let dir = temp_dir("dial");
         let state_path = dir.join("mixer.json");
@@ -2848,7 +3106,7 @@ mod tests {
         .unwrap();
         daemon.pending = Some(PendingDial::Chatmix { game: 100, chat: 35 });
         daemon.last_dial = Instant::now() - Duration::from_secs(1);
-        daemon.flush_dial();
+        daemon.flush_dial(set_sink_volume);
         let state = load_mixer_state(&state_path);
         assert_eq!(state.target.as_deref(), Some("speakers"));
         assert_eq!(state.channels.media, 25);
@@ -2870,8 +3128,7 @@ mod tests {
         )
         .unwrap();
         let mut daemon = MixerDaemon::new(Some(state_path.clone()), Some(conf_path), None);
-        let baseline = daemon.desired_graph(&daemon.state).unwrap();
-        daemon.graph_key = Some(render_graph(&baseline).unwrap());
+        daemon.graph_key = Some("running".into());
         // External edit that would be hidden if flush_dial advanced last_content.
         update_mixer_state(&state_path, |state| {
             state.channels.media = 25;
@@ -2880,7 +3137,7 @@ mod tests {
         .unwrap();
         daemon.pending = Some(PendingDial::Chatmix { game: 100, chat: 35 });
         daemon.last_dial = Instant::now() - Duration::from_secs(1);
-        daemon.flush_dial();
+        daemon.flush_dial(set_sink_volume);
         let written = load_mixer_state(&state_path);
         assert_eq!(written.channels.media, 25);
         assert_eq!(written.dial_mode, DialMode::Volume);
@@ -2939,8 +3196,7 @@ mod tests {
         )
         .unwrap();
         let mut daemon = MixerDaemon::new(Some(state_path.clone()), Some(conf_path), None);
-        let baseline = daemon.desired_graph(&daemon.state).unwrap();
-        daemon.graph_key = Some(render_graph(&baseline).unwrap());
+        daemon.graph_key = Some("running".into());
         daemon.state.channels.game = 55;
         daemon.poll_state_file();
         assert_eq!(daemon.state.channels.game, 55, "unchanged file must not be re-read");

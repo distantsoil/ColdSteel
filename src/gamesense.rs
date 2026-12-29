@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tiny_http::{Header, Request, Response, Server};
 
-use crate::device::ArctisNovaPro;
+use crate::device::{oled_generation, ArctisNovaPro, OledGeneration};
 
 const MAX_BODY: usize = 262_144;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -36,8 +37,9 @@ pub struct GameSenseEngine {
     games: HashMap<String, String>,
     /// (game, event) -> screened handler `datas` lines; `None` uses the default layout.
     bindings: HashMap<(String, String), Option<Vec<String>>>,
-    last_event: Option<Instant>,
-    rendered: bool,
+    // The last request and the visible game can differ while a draw is pending.
+    latest: Option<String>,
+    activity: HashMap<String, Instant>,
 }
 
 impl GameSenseEngine {
@@ -45,8 +47,8 @@ impl GameSenseEngine {
         Self {
             games: HashMap::new(),
             bindings: HashMap::new(),
-            last_event: None,
-            rendered: false,
+            latest: None,
+            activity: HashMap::new(),
         }
     }
 
@@ -147,8 +149,8 @@ impl GameSenseEngine {
             }
         };
         let text = clamp_text(&raw.to_ascii_uppercase());
-        self.rendered = true;
-        self.last_event = Some(Instant::now());
+        self.latest = Some(game.to_string());
+        self.activity.insert(game.to_string(), Instant::now());
         (
             200,
             json!({"ok": true}).to_string(),
@@ -163,8 +165,8 @@ impl GameSenseEngine {
         if !self.games.contains_key(game) {
             return error(404, "unknown game");
         }
-        if self.rendered && self.last_event.is_some() {
-            self.last_event = Some(Instant::now());
+        if let Some(last) = self.activity.get_mut(game) {
+            *last = Instant::now();
         }
         ok()
     }
@@ -179,26 +181,21 @@ impl GameSenseEngine {
         if !had_game && before == self.bindings.len() {
             return error(404, "unknown game");
         }
-        self.rendered = false;
-        self.last_event = None;
-        (
-            200,
-            json!({"ok": true}).to_string(),
-            Some(OledAction::ReturnToUi),
-        )
+        self.activity.remove(game);
+        if self.latest.as_deref() != Some(game) {
+            return ok();
+        }
+        self.latest = None;
+        (200, json!({"ok": true}).to_string(), Some(OledAction::ReturnToUi))
     }
 
     /// Returns `ReturnToUi` once after 30s without events following a render.
     pub fn idle_action(&mut self, now: Instant) -> Option<OledAction> {
-        if !self.rendered {
+        self.activity.retain(|_, last| now.saturating_duration_since(*last) < IDLE_TIMEOUT);
+        if self.activity.contains_key(self.latest.as_ref()?) {
             return None;
         }
-        let last = self.last_event?;
-        if now.saturating_duration_since(last) < IDLE_TIMEOUT {
-            return None;
-        }
-        self.rendered = false;
-        self.last_event = None;
+        self.latest = None;
         Some(OledAction::ReturnToUi)
     }
 }
@@ -266,8 +263,10 @@ fn error(status: u16, message: &str) -> (u16, String, Option<OledAction>) {
 
 pub fn apply_oled(device: &ArctisNovaPro, action: OledAction) -> Result<(), String> {
     match action {
-        OledAction::RenderText(text) => device.display_text(&text, 0, 0, 1, false),
-        OledAction::ReturnToUi => device.return_to_ui(),
+        OledAction::RenderText(text) => device
+            .draw_game(&text, device.oled_generation()?, || true)
+            .map(|_| ()),
+        OledAction::ReturnToUi => device.release_game(),
     }
 }
 
@@ -276,84 +275,170 @@ struct OledWorker {
     join: Option<JoinHandle<()>>,
 }
 
-#[derive(Default)]
+struct PendingDraw {
+    game: String,
+    text: String,
+    generation: OledGeneration,
+}
+
 struct WorkerShared {
-    /// Latest requested action; newer renders replace older pending renders.
-    pending: Option<OledAction>,
-    active: bool,
+    dir: PathBuf,
+    engine: GameSenseEngine,
+    pending: Option<PendingDraw>,
     stop: bool,
 }
 
+impl WorkerShared {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir, engine: GameSenseEngine::new(), pending: None, stop: false }
+    }
+
+    fn handle(&mut self, method: &str, path: &str, body: &str) -> (u16, String) {
+        let (status, response, action) = self.engine.handle_request(method, path, body);
+        match action {
+            Some(OledAction::RenderText(text)) => {
+                self.pending = None;
+                let generation = match oled_generation(&self.dir) {
+                    Ok(generation) => generation,
+                    Err(err) => {
+                        eprintln!("coldsteel: gamesense: {err}");
+                        return (500, json!({"error":"OLED state unavailable"}).to_string());
+                    }
+                };
+                self.pending = Some(PendingDraw {
+                    game: self.engine.latest.clone().expect("render game"),
+                    text,
+                    generation,
+                });
+            }
+            Some(OledAction::ReturnToUi) => self.pending = None,
+            None => {}
+        }
+        (status, response)
+    }
+
+    fn should_restore(&self, game: &str) -> bool {
+        self.stop || self.engine.activity.get(game).is_none_or(|last| last.elapsed() >= IDLE_TIMEOUT)
+    }
+}
+
 impl OledWorker {
-    fn spawn() -> Result<Self, String> {
-        let shared = Arc::new((Mutex::new(WorkerShared::default()), Condvar::new()));
+    fn spawn_with(
+        dir: PathBuf,
+        open: impl FnMut() -> Result<ArctisNovaPro, String> + Send + 'static,
+    ) -> Result<Self, String> {
+        let shared = Arc::new((Mutex::new(WorkerShared::new(dir)), Condvar::new()));
         let worker_shared = Arc::clone(&shared);
         let join = thread::Builder::new()
             .name("gamesense-oled".into())
-            .spawn(move || worker_loop(worker_shared))
+            .spawn(move || worker_loop(worker_shared, open))
             .map_err(|e| format!("spawn gamesense OLED thread: {e}"))?;
-        Ok(Self {
-            shared,
-            join: Some(join),
-        })
+        Ok(Self { shared, join: Some(join) })
     }
 
-    fn submit(&self, action: OledAction) {
+    fn handle(&self, method: &str, path: &str, body: &str) -> (u16, String) {
         let (lock, cvar) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        queue_action(&mut state, action);
+        let response = state.handle(method, path, body);
         cvar.notify_one();
-    }
-
-    fn shutdown(&mut self) {
-        let (lock, cvar) = &*self.shared;
-        {
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            state.stop = true;
-            cvar.notify_one();
-        }
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        response
     }
 }
 
 impl Drop for OledWorker {
     fn drop(&mut self) {
-        self.shutdown();
+        let (lock, cvar) = &*self.shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
+        cvar.notify_one();
+        if let Some(join) = self.join.take() {
+            if join.join().is_err() {
+                eprintln!("coldsteel: gamesense: OLED worker panicked");
+            }
+        }
     }
 }
 
-fn queue_action(state: &mut WorkerShared, action: OledAction) {
-    state.active = matches!(&action, OledAction::RenderText(_));
-    state.pending = Some(action);
-}
-
-fn worker_loop(shared: Arc<(Mutex<WorkerShared>, Condvar)>) {
+fn worker_loop(
+    shared: Arc<(Mutex<WorkerShared>, Condvar)>,
+    mut open: impl FnMut() -> Result<ArctisNovaPro, String>,
+) {
     let (lock, cvar) = &*shared;
-    let mut device: Option<ArctisNovaPro> = None;
+    let mut device = None;
+    let mut visible: Option<(String, OledGeneration)> = None;
+    let mut retry_at: Option<Instant> = None;
+    let mut retry_delay = Duration::from_millis(250);
     loop {
-        let action = {
+        let (draw, stopping) = {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if state.stop {
-                    let restore = state.active
-                        || matches!(state.pending.as_ref(), Some(OledAction::ReturnToUi));
+                    if visible.is_none() {
+                        return;
+                    }
+                    break (None, true);
+                }
+                if state.engine.idle_action(Instant::now()).is_some() {
                     state.pending = None;
-                    state.active = false;
-                    break restore.then_some(OledAction::ReturnToUi);
                 }
-                if let Some(action) = state.pending.take() {
-                    break Some(action);
+                if let Some(draw) = state.pending.take() {
+                    break (Some(draw), false);
                 }
-                state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                let mut deadline = state.engine.activity.values().min().map(|t| *t + IDLE_TIMEOUT);
+                if visible.as_ref().is_some_and(|(game, _)| state.should_restore(game)) {
+                    let Some(retry) = retry_at.filter(|at| *at > Instant::now()) else {
+                        break (None, false);
+                    };
+                    deadline = Some(deadline.map_or(retry, |idle| retry.min(idle)));
+                }
+                state = if let Some(at) = deadline {
+                    let wait = at.saturating_duration_since(Instant::now());
+                    cvar.wait_timeout(state, wait).unwrap_or_else(|e| e.into_inner()).0
+                } else {
+                    cvar.wait(state).unwrap_or_else(|e| e.into_inner())
+                };
             }
         };
-        let Some(action) = action else {
-            break;
-        };
-        if let Err(e) = apply_action(&mut device, action) {
+
+        // Keep the generation across reconnects. A failed second report still
+        // leaves a partial display; a failed first report never claims ownership.
+        let releasing = draw.is_none();
+        let result = (|| {
+            if device.is_none() {
+                device = Some(open()?);
+            }
+            let dev = device.as_ref().expect("device opened");
+            let previous = visible.as_ref().map(|(_, generation)| *generation);
+            dev.game_owner.set(previous);
+            if let Some(draw) = draw {
+                let result = dev.draw_game(&draw.text, draw.generation, || {
+                    let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    state.pending.is_none() && !state.should_restore(&draw.game)
+                });
+                match dev.game_owner.get() {
+                    Some(owner) if Some(owner) != previous => visible = Some((draw.game, owner)),
+                    None => visible = None,
+                    _ => {}
+                }
+                result.map(|_| ())
+            } else {
+                dev.release_game()?;
+                visible = None;
+                Ok(())
+            }
+        })();
+        if releasing && result.is_err() {
+            retry_at = Some(Instant::now() + retry_delay);
+            retry_delay = (retry_delay * 2).min(IDLE_TIMEOUT);
+        } else {
+            retry_at = None;
+            retry_delay = Duration::from_millis(250);
+        }
+        if let Err(e) = result {
+            device = None;
             eprintln!("coldsteel: gamesense: {e}");
+        }
+        if stopping {
+            return;
         }
     }
 }
@@ -388,7 +473,7 @@ pub fn spawn(port: u16) -> Result<GameSenseHandle, String> {
     let join = thread::Builder::new()
         .name("gamesense".into())
         .spawn(move || {
-            if let Err(e) = run(server, port, Some(thread_stop)) {
+            if let Err(e) = listen(server, port, &thread_stop) {
                 eprintln!("coldsteel: gamesense: {e}");
             }
         })
@@ -401,24 +486,23 @@ pub fn spawn(port: u16) -> Result<GameSenseHandle, String> {
 
 pub fn serve(port: u16) -> Result<(), String> {
     let server = bind(port)?;
+    let stop = crate::stop::on_terminate();
     println!("ColdSteel GameSense listener: http://127.0.0.1:{port}/");
-    run(server, port, None)
+    listen(server, port, stop)
 }
 
 fn bind(port: u16) -> Result<Server, String> {
     Server::http(("127.0.0.1", port)).map_err(|e| format!("bind 127.0.0.1:{port}: {e}"))
 }
 
-fn run(server: Server, port: u16, stop: Option<Arc<AtomicBool>>) -> Result<(), String> {
-    let mut engine = GameSenseEngine::new();
-    let mut worker = OledWorker::spawn()?;
-    loop {
-        if stop
-            .as_deref()
-            .is_some_and(|flag| flag.load(Ordering::SeqCst))
-        {
-            break;
-        }
+fn listen(server: Server, port: u16, stop: &AtomicBool) -> Result<(), String> {
+    let worker = OledWorker::spawn_with(crate::config::config_dir(), ArctisNovaPro::open)?;
+    run(server, port, stop, worker);
+    Ok(())
+}
+
+fn run(server: Server, port: u16, stop: &AtomicBool, worker: OledWorker) {
+    while !stop.load(Ordering::SeqCst) {
         match server.recv_timeout(POLL_INTERVAL) {
             Ok(Some(mut request)) => {
                 let host_ok = header_value(&request, "Host")
@@ -467,35 +551,13 @@ fn run(server: Server, port: u16, stop: Option<Arc<AtomicBool>>) -> Result<(), S
                         continue;
                     }
                 };
-                let (status, response, action) = engine.handle_request(&method, &path, &body);
+                let (status, response) = worker.handle(&method, &path, &body);
                 respond_json(request, status, response);
-                if let Some(action) = action {
-                    worker.submit(action);
-                }
             }
             Ok(None) => {}
             Err(e) => eprintln!("coldsteel: gamesense: {e}"),
         }
-        if let Some(action) = engine.idle_action(Instant::now()) {
-            worker.submit(action);
-        }
     }
-    worker.shutdown();
-    Ok(())
-}
-
-fn apply_action(device: &mut Option<ArctisNovaPro>, action: OledAction) -> Result<(), String> {
-    if matches!(&action, OledAction::ReturnToUi) && device.is_none() {
-        return Ok(());
-    }
-    if device.is_none() {
-        *device = Some(ArctisNovaPro::open()?);
-    }
-    let result = apply_oled(device.as_ref().expect("device opened"), action);
-    if result.is_err() {
-        *device = None;
-    }
-    result
 }
 
 fn read_body(request: &mut Request) -> Result<String, (u16, &'static str)> {
@@ -882,7 +944,7 @@ mod tests {
         post(&mut engine, "/bind_game_event", r#"{"game":"c","event":"e"}"#);
         let (status, _, action) = post(&mut engine, "/stop_game", r#"{"game":"c"}"#);
         assert_eq!(status, 200);
-        assert_eq!(action, Some(OledAction::ReturnToUi));
+        assert!(action.is_none());
         assert_eq!(post(&mut engine, "/stop_game", r#"{"game":"c"}"#).0, 404);
 
         let (status, _, action) = post(
@@ -895,7 +957,7 @@ mod tests {
 
         let (status, _, action) = post(&mut engine, "/remove_game", r#"{"game":"a"}"#);
         assert_eq!(status, 200);
-        assert_eq!(action, Some(OledAction::ReturnToUi));
+        assert!(action.is_none());
         let (status, _, action) = post(
             &mut engine,
             "/game_event",
@@ -924,17 +986,91 @@ mod tests {
     }
 
     #[test]
-    fn oled_queue_coalesces_to_latest_action() {
-        let mut state = WorkerShared::default();
-        queue_action(&mut state, OledAction::RenderText("first".into()));
-        queue_action(&mut state, OledAction::RenderText("second".into()));
-        assert!(state.active);
-        assert_eq!(state.pending, Some(OledAction::RenderText("second".into())));
-        queue_action(&mut state, OledAction::ReturnToUi);
-        assert!(!state.active);
-        assert_eq!(state.pending, Some(OledAction::ReturnToUi));
-        queue_action(&mut state, OledAction::RenderText("third".into()));
-        assert!(state.active);
-        assert_eq!(state.pending, Some(OledAction::RenderText("third".into())));
+    fn another_games_heartbeat_does_not_keep_the_display_alive() {
+        let mut engine = GameSenseEngine::new();
+        post(&mut engine, "/game_metadata", r#"{"game":"a"}"#);
+        post(&mut engine, "/bind_game_event", r#"{"game":"b","event":"e"}"#);
+        post(&mut engine, "/game_event", r#"{"game":"b","event":"e"}"#);
+        let last = Instant::now() + IDLE_TIMEOUT;
+        engine.activity.insert("b".into(), last);
+        assert_eq!(post(&mut engine, "/game_heartbeat", r#"{"game":"a"}"#).0, 200);
+        assert!(engine.idle_action(last).is_none());
+        assert_eq!(engine.idle_action(last + IDLE_TIMEOUT), Some(OledAction::ReturnToUi));
+        assert!(post(&mut engine, "/stop_game", r#"{"game":"b"}"#).2.is_none());
+    }
+
+    #[test]
+    fn cancelling_a_pending_game_does_not_restore_over_the_visible_game() {
+        let dir = crate::fsutil::TempDir::new("pending");
+        let mut state = WorkerShared::new(dir.to_path_buf());
+        for game in ["a", "b"] {
+            let body = format!(r#"{{"game":"{game}","event":"e"}}"#);
+            state.handle("POST", "/bind_game_event", &body);
+            state.handle("POST", "/game_event", &body);
+        }
+        assert_eq!(state.pending.as_ref().unwrap().game, "b");
+        state.handle("POST", "/stop_game", r#"{"game":"b"}"#);
+        assert!(state.pending.is_none());
+        assert!(!state.should_restore("a"));
+        state.handle("POST", "/stop_game", r#"{"game":"a"}"#);
+        assert!(state.should_restore("a"));
+    }
+
+    #[test]
+    fn failed_release_retries_without_a_new_game_event() {
+        use crate::device::tests::{device_in, test_device, MockTransport};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut mock = MockTransport::new();
+        mock.feature_signal = Some(tx.clone());
+        mock.fail_feature = Some(Mutex::new(2));
+        let (dir, first) = test_device(mock);
+        let recovered = MockTransport::new();
+        let writes = recovered.shared_writes();
+        let mut attempts = [
+            Ok(first),
+            Err("device temporarily unavailable".into()),
+            Ok(device_in(&dir, recovered)),
+        ].into_iter();
+        let worker = OledWorker::spawn_with(dir.to_path_buf(), move || {
+            let attempt = attempts.next().unwrap();
+            if attempts.len() == 0 {
+                tx.send(()).unwrap();
+            }
+            attempt
+        }).unwrap();
+        let body = r#"{"game":"g","event":"e"}"#;
+        worker.handle("POST", "/bind_game_event", body);
+        worker.handle("POST", "/game_event", body);
+        let report = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        report();
+        report();
+        worker.handle("POST", "/stop_game", body);
+        report();
+        drop(worker);
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0][1], crate::protocol::CMD_OLED_RETURN_TO_UI);
+    }
+
+    #[test]
+    fn termination_waits_for_the_render_and_releases_the_display_once() {
+        use crate::device::tests::{test_device, MockTransport};
+        let mut mock = MockTransport::new();
+        let writes = mock.shared_writes();
+        let (tx, rx) = std::sync::mpsc::channel();
+        mock.feature_signal = Some(tx);
+        let (dir, device) = test_device(mock);
+        let mut device = Some(device);
+        let worker =
+            OledWorker::spawn_with(dir.to_path_buf(), move || Ok(device.take().unwrap())).unwrap();
+        let body = r#"{"game":"g","event":"e"}"#;
+        worker.handle("POST", "/bind_game_event", body);
+        worker.handle("POST", "/game_event", body);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let stop = AtomicBool::new(true);
+        run(bind(0).unwrap(), 0, &stop, worker);
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0][1], crate::protocol::CMD_OLED_RETURN_TO_UI);
     }
 }

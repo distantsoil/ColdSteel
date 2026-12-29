@@ -10,7 +10,9 @@ pkgdesc="Linux control and PipeWire mixer for SteelSeries Arctis headsets"
 arch=('x86_64' 'aarch64')
 url="https://github.com/distantsoil/ColdSteel"
 license=('MIT')
-depends=('gcc-libs' 'fontconfig' 'libpulse' 'pipewire' 'pipewire-pulse' 'wireplumber' 'libmysofa' 'libxkbcommon' 'vulkan-icd-loader' 'wayland' 'libx11' 'curl')
+depends=('gcc-libs' 'fontconfig' 'libpulse' 'pipewire' 'pipewire-pulse' 'wireplumber'
+         'libmysofa' 'libxkbcommon' 'libxkbcommon-x11' 'vulkan-icd-loader' 'wayland'
+         'libx11' 'libxcursor' 'libxi' 'libxrandr' 'curl')
 optdepends=('gpu-screen-recorder: instant replay buffer' 'noise-suppression-for-voice: microphone noise suppression')
 makedepends=('rust' 'pkgconf')
 source=()

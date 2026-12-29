@@ -1,10 +1,11 @@
 //! High-level control of the Arctis Nova Pro Wireless base station.
 
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::fsutil::lock_file;
+use crate::fsutil::{lock_file, read_for_update, write_atomic};
 use crate::oled;
 use crate::protocol::{
     command_frame, eq_payload, parse_audio_settings, parse_event, parse_status, parse_ux_settings,
@@ -16,9 +17,21 @@ use crate::protocol::{
 };
 use crate::transport::{open_device, Transport};
 
+pub(crate) type OledGeneration = [u8; 16];
+
+// A queued render can snapshot this without waiting for a slow HID transaction.
+// The compare and all changes happen under hid.lock, never on the snapshot alone.
+pub(crate) fn oled_generation(dir: &Path) -> Result<OledGeneration, String> {
+    match read_for_update(&dir.join("oled.owner"))? {
+        None => Ok([0; 16]),
+        Some(bytes) => bytes.try_into().map_err(|_| "invalid OLED owner".into()),
+    }
+}
+
 pub struct ArctisNovaPro {
     transport: Box<dyn Transport>,
     lock_path: PathBuf,
+    pub(crate) game_owner: Cell<Option<OledGeneration>>,
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +46,7 @@ impl ArctisNovaPro {
         Ok(Self {
             transport: open_device()?,
             lock_path: crate::config::config_dir().join("hid.lock"),
+            game_owner: Cell::new(None),
         })
     }
 
@@ -41,6 +55,7 @@ impl ArctisNovaPro {
         Self {
             transport,
             lock_path,
+            game_owner: Cell::new(None),
         }
     }
 
@@ -72,7 +87,14 @@ impl ArctisNovaPro {
     pub fn send(&self, cmd: u8, payload: &[u8]) -> Result<(), String> {
         // Transient device modes (ChatMix reporting, base icon, OLED restore)
         // are not part of the cached status/audio/UX snapshot; keep the cache.
-        self.transaction(|| self.send_raw(cmd, payload))
+        self.transaction(|| {
+            if cmd == CMD_OLED_RETURN_TO_UI {
+                self.change_display(None, || self.send_raw(cmd, payload))?;
+                Ok(())
+            } else {
+                self.send_raw(cmd, payload)
+            }
+        })
     }
 
     fn send_setting(&self, cmd: u8, payload: &[u8]) -> Result<(), String> {
@@ -335,15 +357,84 @@ impl ArctisNovaPro {
         })
     }
 
-    pub fn draw_bitmap(&self, bitmap: &oled::Bitmap) -> Result<(), String> {
+    pub(crate) fn oled_generation(&self) -> Result<OledGeneration, String> {
+        oled_generation(self.lock_path.parent().expect("HID lock directory"))
+    }
+
+    // Reserve the generation before writing: a filesystem failure must not leave a
+    // previous listener entitled to clear a newer display. Called under hid.lock.
+    fn change_display(
+        &self,
+        queued: Option<OledGeneration>,
+        first_write: impl FnOnce() -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let previous = self.oled_generation()?;
+        if queued.is_some_and(|snapshot| snapshot != previous)
+            && self.game_owner.get() != Some(previous)
+        {
+            self.game_owner.set(None);
+            return Ok(false);
+        }
+        let mut next = [0; 16];
+        getrandom::fill(&mut next).map_err(|e| format!("OLED generation: {e}"))?;
+        let path = self.lock_path.with_file_name("oled.owner");
+        write_atomic(&path, &next)?;
+        if let Err(err) = first_write() {
+            write_atomic(&path, &previous).map_err(|e| format!("{err}; restore OLED owner: {e}"))?;
+            return Err(err);
+        }
+        // Even a partial frame has replaced pixels and needs cleanup.
+        self.game_owner.set(queued.map(|_| next));
+        Ok(true)
+    }
+
+    fn draw(
+        &self,
+        bitmap: &oled::Bitmap,
+        queued: Option<OledGeneration>,
+        current: impl FnOnce() -> bool,
+    ) -> Result<bool, String> {
         let reports = oled::screen_reports(bitmap)?;
         self.transaction(|| {
-            for report in &reports {
-                self.transport.send_feature_report(report)?;
-                // The base station needs time to blit each 64px column; sending
-                // the next report immediately makes it drop or merge frames.
-                std::thread::sleep(std::time::Duration::from_millis(40));
+            if !current()
+                || !self.change_display(queued, || self.transport.send_feature_report(&reports[0]))?
+            {
+                return Ok(false);
             }
+            // The base station needs time to blit each 64px column.
+            std::thread::sleep(Duration::from_millis(40));
+            for report in &reports[1..] {
+                self.transport.send_feature_report(report)?;
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Ok(true)
+        })
+    }
+
+    pub fn draw_bitmap(&self, bitmap: &oled::Bitmap) -> Result<(), String> {
+        self.draw(bitmap, None, || true).map(|_| ())
+    }
+
+    pub(crate) fn draw_game(
+        &self,
+        text: &str,
+        queued: OledGeneration,
+        current: impl FnOnce() -> bool,
+    ) -> Result<bool, String> {
+        let mut bitmap = oled::Bitmap::new();
+        bitmap.draw_text(0, 0, text, 1, true, true);
+        self.draw(&bitmap, Some(queued), current)
+    }
+
+    pub(crate) fn release_game(&self) -> Result<(), String> {
+        let Some(owner) = self.game_owner.get() else {
+            return Ok(());
+        };
+        self.transaction(|| {
+            if self.oled_generation()? == owner {
+                self.send_raw(CMD_OLED_RETURN_TO_UI, &[])?;
+            }
+            self.game_owner.set(None);
             Ok(())
         })
     }
@@ -402,28 +493,32 @@ impl ArctisNovaPro {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::fsutil::TempDir;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
-    struct MockTransport {
+    pub(crate) struct MockTransport {
         queued: Mutex<VecDeque<Vec<u8>>>,
         writes: Arc<Mutex<Vec<Vec<u8>>>>,
         status_events: Mutex<Vec<Vec<u8>>>,
+        pub(crate) feature_signal: Option<std::sync::mpsc::Sender<()>>,
+        pub(crate) fail_feature: Option<Mutex<usize>>,
     }
 
     impl MockTransport {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 queued: Mutex::new(VecDeque::new()),
                 writes: Arc::new(Mutex::new(Vec::new())),
                 status_events: Mutex::new(Vec::new()),
+                feature_signal: None,
+                fail_feature: None,
             }
         }
 
-        fn shared_writes(&self) -> Arc<Mutex<Vec<Vec<u8>>>> {
+        pub(crate) fn shared_writes(&self) -> Arc<Mutex<Vec<Vec<u8>>>> {
             Arc::clone(&self.writes)
         }
     }
@@ -468,6 +563,16 @@ mod tests {
         }
 
         fn send_feature_report(&self, _data: &[u8]) -> Result<(), String> {
+            if let Some(tx) = &self.feature_signal {
+                let _ = tx.send(());
+            }
+            if let Some(countdown) = &self.fail_feature {
+                let mut remaining = countdown.lock().unwrap();
+                *remaining -= 1;
+                if *remaining == 0 {
+                    return Err("OLED report failed".into());
+                }
+            }
             Ok(())
         }
 
@@ -480,10 +585,93 @@ mod tests {
         }
     }
 
-    fn test_device(mock: MockTransport) -> (TempDir, ArctisNovaPro) {
+    pub(crate) fn test_device(mock: MockTransport) -> (TempDir, ArctisNovaPro) {
         let dir = TempDir::new("test");
-        let device = ArctisNovaPro::with_transport(Box::new(mock), dir.join("hid.lock"));
+        let device = device_in(&dir, mock);
         (dir, device)
+    }
+
+    pub(crate) fn device_in(dir: &Path, mock: MockTransport) -> ArctisNovaPro {
+        ArctisNovaPro::with_transport(Box::new(mock), dir.join("hid.lock"))
+    }
+
+    #[test]
+    fn another_handle_can_replace_a_game_display_without_being_cleared() {
+        use crate::gamesense::{apply_oled, OledAction};
+        let mock = MockTransport::new();
+        let writes = mock.shared_writes();
+        let (dir, game) = test_device(mock);
+        let other = MockTransport::new();
+        let other_writes = other.shared_writes();
+        let manual = ArctisNovaPro::with_transport(Box::new(other), dir.join("hid.lock"));
+        let event = OledAction::RenderText("event".into());
+        apply_oled(&game, event.clone()).unwrap();
+        let queued = game.oled_generation().unwrap();
+        manual.display_text_centered("manual", 1, false).unwrap();
+        assert!(!game.draw_game("stale", queued, || true).unwrap());
+        apply_oled(&game, OledAction::ReturnToUi).unwrap();
+        assert!(writes.lock().unwrap().is_empty());
+
+        apply_oled(&game, event.clone()).unwrap();
+        apply_oled(&manual, event).unwrap();
+        apply_oled(&game, OledAction::ReturnToUi).unwrap();
+        assert!(writes.lock().unwrap().is_empty());
+        apply_oled(&manual, OledAction::ReturnToUi).unwrap();
+        apply_oled(&manual, OledAction::ReturnToUi).unwrap();
+        let writes = other_writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0][1], CMD_OLED_RETURN_TO_UI);
+    }
+
+    #[test]
+    fn stop_and_idle_leave_a_newer_manual_bitmap_in_place() {
+        use crate::gamesense::{apply_oled, GameSenseEngine};
+        let mock = MockTransport::new();
+        let writes = mock.shared_writes();
+        let (dir, game) = test_device(mock);
+        let manual =
+            ArctisNovaPro::with_transport(Box::new(MockTransport::new()), dir.join("hid.lock"));
+        let body = r#"{"game":"g","event":"e"}"#;
+        for stop in [true, false] {
+            let mut engine = GameSenseEngine::new();
+            engine.handle_request("POST", "/bind_game_event", body);
+            let (_, _, draw) = engine.handle_request("POST", "/game_event", body);
+            apply_oled(&game, draw.unwrap()).unwrap();
+            manual.draw_bitmap(&oled::Bitmap::new()).unwrap();
+            let release = if stop {
+                engine.handle_request("POST", "/stop_game", body).2
+            } else {
+                engine.idle_action(Instant::now() + Duration::from_secs(31))
+            };
+            apply_oled(&game, release.unwrap()).unwrap();
+            assert!(writes.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_render_that_reached_the_display_needs_cleanup() {
+        use crate::gamesense::{apply_oled, OledAction};
+        for (fail_at, restores) in [(1, 0), (2, 1)] {
+            let mut mock = MockTransport::new();
+            mock.fail_feature = Some(Mutex::new(fail_at));
+            let writes = mock.shared_writes();
+            let (_dir, device) = test_device(mock);
+            assert!(apply_oled(&device, OledAction::RenderText("event".into())).is_err());
+            apply_oled(&device, OledAction::ReturnToUi).unwrap();
+            assert_eq!(writes.lock().unwrap().len(), restores);
+        }
+    }
+
+    #[test]
+    fn manual_restore_invalidates_game_cleanup() {
+        use crate::gamesense::{apply_oled, OledAction};
+        let mock = MockTransport::new();
+        let writes = mock.shared_writes();
+        let (_dir, device) = test_device(mock);
+        apply_oled(&device, OledAction::RenderText("event".into())).unwrap();
+        device.return_to_ui().unwrap();
+        apply_oled(&device, OledAction::ReturnToUi).unwrap();
+        assert_eq!(writes.lock().unwrap().len(), 1);
     }
 
     #[test]

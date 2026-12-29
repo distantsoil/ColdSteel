@@ -344,12 +344,11 @@ struct Gui {
     preset_row_delete: Option<String>,
     icon: Option<egui::TextureHandle>,
     // Indexed like `STRIPS`.
-    restore_volume: [i32; 6],
     drag_volume: [Option<i32>; 6],
     meters: crate::meters::Meters,
     meter_display: [f32; 5],
     toast: Option<(String, Instant)>,
-    last_mute: [bool; 6],
+    last_mute: [Option<bool>; 6],
     last_hw_mic_mute: Option<bool>,
     last_noise_control: Option<u8>,
     anc_guard: Option<Instant>,
@@ -531,12 +530,11 @@ impl Gui {
             preset_creating: false,
             preset_row_delete: None,
             icon: load_icon(ctx),
-            restore_volume: [100, 100, 100, 100, 80, 100],
             drag_volume: [None; 6],
             meters: crate::meters::Meters::spawn(),
             meter_display: [0.0; 5],
             toast: None,
-            last_mute: [false; 6],
+            last_mute: [None; 6],
             last_hw_mic_mute: None,
             last_noise_control: None,
             anc_guard: None,
@@ -770,16 +768,19 @@ impl Gui {
     }
 
     fn remember_mute_state(&mut self) {
-        self.last_mute = std::array::from_fn(|strip| self.strip_volume(strip) == 0);
+        self.last_mute = STRIPS.map(|name| self.snap.mixer.muted(name));
         self.last_hw_mic_mute = self.snap.device.status.map(|s| s.mic_muted);
     }
 
     fn watch_mute_toasts(&mut self) {
-        for strip in 0..STRIPS.len() {
-            let muted = self.strip_volume(strip) == 0;
-            if muted != self.last_mute[strip] {
-                self.strip_mute_toast(strip, muted);
+        for (strip, name) in STRIPS.into_iter().enumerate() {
+            let muted = self.snap.mixer.muted(name);
+            if let (Some(previous), Some(current)) = (self.last_mute[strip], muted) {
+                if previous != current {
+                    self.strip_mute_toast(strip, current);
+                }
             }
+            self.last_mute[strip] = muted;
         }
         if let Some(hw) = self.snap.device.status.map(|s| s.mic_muted) {
             if self.last_hw_mic_mute != Some(hw) {
@@ -1551,23 +1552,22 @@ impl Gui {
                     let inner = ui.available_width();
                     let ch_gap = 6.0;
                     let tile_w = ((inner - ch_gap * 5.0) / 6.0).floor().max(44.0);
-                    let master = self.strip_volume(MASTER_STRIP);
-                    let game = self.strip_volume(0);
-                    let chat = self.strip_volume(1);
-                    let media = self.strip_volume(2);
-                    let aux = self.strip_volume(3);
-                    let mic = self.strip_volume(MIC_STRIP);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = ch_gap;
-                        for (label, value, color) in [
-                            ("Master", master, CH_MASTER),
-                            ("Game", game, CH_GAME),
-                            ("Chat", chat, CH_CHAT),
-                            ("Media", media, CH_MEDIA),
-                            ("Aux", aux, CH_AUX),
-                            ("Mic", mic, CH_MIC),
+                        for (strip, label, color) in [
+                            (MASTER_STRIP, "Master", CH_MASTER),
+                            (0, "Game", CH_GAME),
+                            (1, "Chat", CH_CHAT),
+                            (2, "Media", CH_MEDIA),
+                            (3, "Aux", CH_AUX),
+                            (MIC_STRIP, "Mic", CH_MIC),
                         ] {
-                            channel_mini_tile(ui, tile_w, label, &format!("{value}%"), color);
+                            let value = if self.snap.mixer.muted(STRIPS[strip]) == Some(true) {
+                                "Muted".into()
+                            } else {
+                                format!("{}%", self.strip_volume(strip))
+                            };
+                            channel_mini_tile(ui, tile_w, label, &value, color);
                         }
                     });
                     ui.add_space(6.0);
@@ -2317,7 +2317,7 @@ impl Gui {
         let device_title = self.snap.device.description.to_uppercase();
         let status = self.snap.device.status;
         let online = status.map(|s| s.headset.online).unwrap_or(false);
-        let muted = self.strip_volume(MIC_STRIP) == 0;
+        let muted = self.snap.mixer.muted("mic") == Some(true) || status.is_some_and(|s| s.mic_muted);
         let tab = self.engine_tab;
         ui.allocate_ui_with_layout(
             egui::vec2(width, height),
@@ -3044,9 +3044,13 @@ impl Gui {
         let color = channel_color(scope);
         let is_channel = strip < CHANNELS.len();
         let volume = self.strip_volume(strip);
-        let muted = volume == 0;
-        let enabled = strip != MIC_STRIP
-            || self.snap.mixer.info.as_ref().is_some_and(|info| info.mic_source.is_some());
+        let mute = self.snap.mixer.muted(scope);
+        let muted = mute == Some(true);
+        let enabled = match strip {
+            MASTER_STRIP => self.snap.mixer.info.as_ref().and_then(|i| i.target_volume).is_some(),
+            MIC_STRIP => self.snap.mixer.info.as_ref().and_then(|i| i.mic_volume).is_some(),
+            _ => true,
+        };
         let row = egui::Layout::left_to_right(egui::Align::Center);
         let centered = egui::Layout::top_down(egui::Align::Center);
         ui.allocate_ui_with_layout(
@@ -3149,9 +3153,6 @@ impl Gui {
                                 _ => {}
                             }
                         }
-                        if fader_value > 0 {
-                            self.restore_volume[strip] = fader_value;
-                        }
                         ui.add_space(8.0);
                         let (mute_label, mute_kind) = if muted {
                             ("Muted", BtnKind::Danger)
@@ -3159,7 +3160,7 @@ impl Gui {
                             ("Mute", BtnKind::Secondary)
                         };
                         let mute_clicked = ui
-                            .add_enabled_ui(enabled, |ui| {
+                            .add_enabled_ui(mute.is_some(), |ui| {
                                 let size = egui::vec2(inner_w, 28.0);
                                 ui.allocate_ui_with_layout(size, centered, |ui| {
                                     button_sized(ui, mute_label, mute_kind, 76.0, 28.0)
@@ -3169,14 +3170,8 @@ impl Gui {
                             .inner
                             .clicked();
                         if mute_clicked {
-                            let next = if fader_value == 0 {
-                                self.restore_volume[strip].max(1)
-                            } else {
-                                0
-                            };
-                            match self.set_strip_volume(strip, next) {
-                                Ok(true) => self.strip_mute_toast(strip, next == 0),
-                                Ok(false) => {}
+                            match self.app.set_mute(&mut self.snap.mixer, scope, !muted) {
+                                Ok(()) => self.strip_mute_toast(strip, !muted),
                                 Err(e) => self.message = e.to_string(),
                             }
                         }
@@ -3243,7 +3238,7 @@ impl Gui {
             _ => channel_title(STRIPS[strip]),
         };
         self.push_toast(format!("{name} {}", if muted { "muted" } else { "unmuted" }));
-        self.last_mute[strip] = muted;
+        self.last_mute[strip] = Some(muted);
     }
 
     fn strip_device_row(
@@ -7950,7 +7945,7 @@ fn volume_fader(
             egui::Stroke::new(1.0, BORDER_SUBTLE),
             egui::StrokeKind::Inside,
         );
-        let lvl = if enabled { level.clamp(0.0, 1.0) } else { 0.0 };
+        let lvl = if enabled && !muted { level.clamp(0.0, 1.0) } else { 0.0 };
         if lvl > 0.004 {
             let meter_h = (meter.height() - 2.0) * lvl;
             let fill_rect = egui::Rect::from_min_max(

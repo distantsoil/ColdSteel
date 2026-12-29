@@ -462,7 +462,7 @@ function addStepper(input, step, name) {
 
 // Follow the finger: one request at a time, always with the newest level.
 function liveFader(input, ch) {
-  let from = null, wanted = null, sending = null, sent = false;
+  let wanted = null, sending = null, sent = false;
   const pump = async () => {
     while (wanted !== null) {
       const percent = wanted;
@@ -474,20 +474,19 @@ function liveFader(input, ch) {
   };
   const finish = async () => {
     const body = { channel: ch, percent: Number(input.value) };
-    if (from !== null) body.from = from;
-    from = wanted = null;
+    wanted = null;
     sent = false;
     await sending;
     send("/api/mixer", body);
   };
-  input.addEventListener("pointerdown", () => { from = Number(input.value); sent = false; });
+  input.addEventListener("pointerdown", () => { sent = false; });
   input.addEventListener("input", () => {
     if (!dragging || !dragging.moved) return;
     wanted = Number(input.value);
     sending = sending || pump();
   });
   input.addEventListener("change", finish);
-  input.addEventListener("undo", () => { if (sent) finish(); else from = null; });
+  input.addEventListener("undo", () => { if (sent) finish(); });
 }
 
 function buildStaticControls() {
@@ -741,7 +740,7 @@ function render(data, forceSync) {
   const dialNote = $("#dialToggleNote");
   if (mix.running) {
     dialToggles.style.display = "none";
-    dialNote.textContent = "Sidetone, mic gain and EQ are read back from the headset. mix run owns ChatMix reporting and the base-station icon while it is running. Brightness and auto-off are read back from the base station.";
+    dialNote.textContent = "The mixer manages the dial and base-station icon unless SteelSeries GG is running on Windows. Sidetone, mic gain, EQ, brightness and auto-off are read back from the device.";
   } else {
     dialToggles.style.display = "";
     dialNote.textContent = "Sidetone, mic gain, EQ preset and bands, brightness and auto-off are read back. ChatMix dial reporting and base-station icon state are write-only and not read back.";
@@ -762,8 +761,11 @@ function render(data, forceSync) {
     const missing = levels[ch] === null || levels[ch] === undefined;
     const value = missing ? 0 : Math.round(levels[ch]);
     input.closest(".channel").querySelectorAll("input, button").forEach((el) => { el.disabled = missing; });
-    const muted = !missing && value === 0;
+    const flag = ch === "master" ? mix.output_muted : ch === "mic" ? mix.mic_muted
+      : (mix.state.muted_channels || []).includes(ch);
+    const muted = flag === true;
     const mute = $("#mute-" + ch);
+    mute.disabled = typeof flag !== "boolean";
     mute.textContent = muted ? "Muted" : "Mute";
     mute.classList.toggle("on", muted);
     mute.setAttribute("aria-pressed", String(muted));

@@ -100,6 +100,17 @@ fn snapshot_from_cache(
     })
 }
 
+impl MixerSnapshot {
+    pub(crate) fn muted(&self, name: &str) -> Option<bool> {
+        match name {
+            "master" => self.info.as_ref()?.target_muted,
+            "mic" => self.info.as_ref()?.mic_muted,
+            _ if CHANNELS.contains(&name) => Some(self.state.muted_channels.contains(name)),
+            _ => None,
+        }
+    }
+}
+
 impl App {
     pub fn new() -> Self {
         Self::with_paths(mixer_state_path(), profiles::profiles_dir())
@@ -293,6 +304,39 @@ impl App {
         mixer::set_channel_volume(&self.state_path, channel, percent).map_err(AppError::Unavailable)
     }
 
+    pub(crate) fn set_mute(
+        &self,
+        mixer: &mut MixerSnapshot,
+        name: &str,
+        muted: bool,
+    ) -> Result<(), AppError> {
+        if CHANNELS.contains(&name) {
+            mixer.state = crate::config::update_mixer_state(&self.state_path, |state| {
+                if muted {
+                    state.muted_channels.insert(name.to_string());
+                } else {
+                    state.muted_channels.remove(name);
+                }
+            }).map_err(AppError::Io)?;
+            return Ok(());
+        }
+        let endpoint = match name {
+            "master" => crate::native::Endpoint::Output,
+            "mic" => crate::native::Endpoint::Mic,
+            _ => return Err(AppError::InvalidInput(format!("unknown channel: {name}"))),
+        };
+        let unavailable = || AppError::Unavailable(format!("{name} mute is unavailable"));
+        let info = mixer.info.as_mut().ok_or_else(unavailable)?;
+        let (device, flag) = match endpoint {
+            crate::native::Endpoint::Output => (&info.target, &mut info.target_muted),
+            crate::native::Endpoint::Mic => (&info.mic_source, &mut info.mic_muted),
+        };
+        let device = device.as_deref().ok_or_else(unavailable)?;
+        endpoint.set_mute(device, muted).map_err(AppError::Unavailable)?;
+        *flag = Some(muted);
+        Ok(())
+    }
+
     pub fn set_balance(&self, balance: i32) -> Result<(MixerState, u8, u8), AppError> {
         if !(-100..=100).contains(&balance) {
             return Err(AppError::InvalidInput(
@@ -408,10 +452,12 @@ impl App {
         if let Some(settings) = audio {
             device.sidetone = device.sidetone.or(Some(settings.sidetone));
             device.mic_gain = device.mic_gain.or(Some(settings.mic_volume));
-            device.eq_preset = device.eq_preset.or(Some(settings.eq_preset));
-            device.eq_bands = device
-                .eq_bands
-                .or_else(|| Some(settings.eq_bands.to_vec()));
+            if device.eq_bands.is_none() {
+                let preset = *device.eq_preset.get_or_insert(settings.eq_preset);
+                if preset == 4 {
+                    device.eq_bands = Some(settings.eq_bands.to_vec());
+                }
+            }
         }
         if device.noise_control.is_none() {
             let status = match &cached {
@@ -437,6 +483,9 @@ impl App {
         include_device: bool,
     ) -> Result<String, AppError> {
         let state = load_mixer_state(&self.state_path);
+        if overrides.eq_bands.is_some() && overrides.eq_preset.is_some_and(|p| p != 4) {
+            return Err(AppError::InvalidInput("custom EQ bands require preset 4".into()));
+        }
         let mut profile = Profile::from_mixer(name, &state);
         profile.description = description.to_string();
         profile.match_processes = matches.to_vec();
@@ -445,6 +494,9 @@ impl App {
         } else {
             overrides.clone()
         };
+        if profile.device.eq_bands.is_some() {
+            profile.device.eq_preset = Some(4);
+        }
         profiles::save_profile(&self.profiles_dir, &mut profile, force)
             .map_err(AppError::InvalidInput)
     }
@@ -561,6 +613,36 @@ mod tests {
     }
 
     #[test]
+    fn explicit_bands_override_the_connected_devices_preset() {
+        use crate::device::tests::{test_device, MockTransport};
+        use crate::protocol::{CMD_EQ_BANDS, CMD_EQ_PRESET};
+        let mock = MockTransport::new();
+        let writes = mock.shared_writes();
+        let (dir, device) = test_device(mock);
+        let mut app = App::with_paths(dir.join("mixer.json"), dir.join("profiles"));
+        app.device = Some(device);
+        let mut overrides = ProfileDevice {
+            eq_bands: Some(vec![2.5; 10]),
+            ..Default::default()
+        };
+        app.save_profile("Custom", "", &[], &overrides, false, true).unwrap();
+        app.apply_profile("Custom").unwrap();
+        {
+            let frames = writes.lock().unwrap();
+            assert!(frames.iter().any(|f| f[1..3] == [CMD_EQ_PRESET, 4]));
+            assert!(frames.iter().any(|f| f[1] == CMD_EQ_BANDS && f[2..12] == [25; 10]));
+        }
+        overrides.eq_preset = Some(2);
+        assert!(app.save_profile("Conflict", "", &[], &overrides, false, true).is_err());
+        writes.lock().unwrap().clear();
+        app.save_profile("Stock", "", &[], &ProfileDevice::default(), false, true).unwrap();
+        app.apply_profile("Stock").unwrap();
+        let frames = writes.lock().unwrap();
+        assert!(frames.iter().any(|f| f[1..3] == [CMD_EQ_PRESET, 3]));
+        assert!(!frames.iter().any(|f| f[1] == CMD_EQ_BANDS));
+    }
+
+    #[test]
     fn cache_snapshot_requires_freshness_and_live_daemon() {
         let snap = snapshot_from_cache(sample_cache(), 11_000, true, "dev").unwrap();
         assert!(snap.connected);
@@ -575,6 +657,40 @@ mod tests {
             "dev",
         )
         .is_none());
+    }
+
+    #[test]
+    fn mute_indicators_follow_endpoint_flags_not_levels() {
+        let mut mixer = MixerSnapshot {
+            available: true,
+            error: None,
+            state: MixerState::default(),
+            info: Some(CheckState {
+                state: MixerState::default(),
+                running: true,
+                sinks: Default::default(),
+                target: Some("Output".into()),
+                target_volume: Some(5),
+                target_muted: Some(true),
+                channel_targets: Default::default(),
+                default_sink: None,
+                config_file: String::new(),
+                mic_source: Some("Input".into()),
+                mic_volume: Some(0),
+                mic_muted: Some(false),
+                sources: Vec::new(),
+                streams: Vec::new(),
+            }),
+            sinks: Vec::new(),
+        };
+        assert_eq!(mixer.muted("master"), Some(true));
+        assert_eq!(mixer.muted("mic"), Some(false));
+        mixer.info.as_mut().unwrap().target_muted = Some(false);
+        assert_eq!(mixer.muted("master"), Some(false));
+        assert_eq!(mixer.info.as_ref().unwrap().target_volume, Some(5));
+        mixer.info = None;
+        assert_eq!(mixer.muted("master"), None);
+        assert_eq!(mixer.muted("mic"), None);
     }
 
     #[test]
