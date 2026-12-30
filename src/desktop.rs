@@ -25,6 +25,9 @@ pub struct DesktopConfig {
     pub web_panel_lan: bool,
     pub chatmix_reporting: bool,
     pub sonar_icon: bool,
+    pub auto_update_check: bool,
+    /// Newest release already announced, so each one notifies only once.
+    pub update_notified: String,
 }
 
 impl Default for DesktopConfig {
@@ -39,6 +42,8 @@ impl Default for DesktopConfig {
             web_panel_lan: false,
             chatmix_reporting: true,
             sonar_icon: true,
+            auto_update_check: true,
+            update_notified: String::new(),
         }
     }
 }
@@ -120,7 +125,7 @@ pub fn windows_autostart_entry(exe: &Path) -> String {
     format!("\"{}\" gui --tray", exe.to_string_lossy())
 }
 
-fn xml_escape(text: &str) -> String {
+pub(crate) fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -288,6 +293,8 @@ mod tests {
         assert_eq!(old.gamesense_port, 1234);
         assert!(old.chatmix_reporting);
         assert!(old.sonar_icon);
+        assert!(old.auto_update_check);
+        assert_eq!(old.update_notified, "");
 
         let new: DesktopConfig =
             serde_json::from_str(r#"{"chatmix_reporting":false,"sonar_icon":false}"#).unwrap();

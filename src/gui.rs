@@ -391,11 +391,31 @@ struct Gui {
     update_status: String,
     update_release: Option<ReleaseInfo>,
     update_rx: Option<Receiver<Result<UpdateEvent, String>>>,
+    /// The running check was started by the timer, not by the user.
+    update_auto: bool,
+    /// `None` once an update is installed and only needs a restart.
+    next_update_check: Option<Instant>,
+    update_clicked: bool,
+    notice_tx: mpsc::Sender<UpdateNotice>,
+    notice_rx: Receiver<UpdateNotice>,
 }
 
 enum UpdateEvent {
     Checked(ReleaseInfo),
     Installed(String),
+}
+
+enum UpdateNotice {
+    Shown(String),
+    Failed(String),
+    Clicked,
+}
+
+/// The version to notify about, unless it was already announced.
+fn update_to_announce(release: Option<&ReleaseInfo>, notified: &str) -> Option<String> {
+    release
+        .filter(|release| release.newer && release.version != notified)
+        .map(|release| release.version.clone())
 }
 
 struct StreamDrag {
@@ -442,6 +462,7 @@ impl Gui {
         start_hidden: bool,
     ) -> Self {
         desktop_cfg.autostart_enabled = crate::desktop::autostart_is_enabled();
+        let (notice_tx, notice_rx) = mpsc::channel();
         let mut app = App::new();
         let snap = app.snapshot();
         let initial_active_profile = snap.active_profile.clone();
@@ -576,6 +597,12 @@ impl Gui {
             update_status: String::new(),
             update_release: None,
             update_rx: None,
+            update_auto: false,
+            // Leave the network time to come up after login.
+            next_update_check: Some(Instant::now() + Duration::from_secs(30)),
+            update_clicked: false,
+            notice_tx,
+            notice_rx,
         };
         #[cfg(target_os = "linux")]
         if gui.replay.enabled && !gui.replay.running {
@@ -726,9 +753,15 @@ impl Gui {
             Ok(Ok(UpdateEvent::Installed(message))) => {
                 self.update_status = message;
                 self.update_rx = None;
+                self.next_update_check = None;
             }
             Ok(Err(e)) => {
-                self.update_status = e;
+                if self.update_auto {
+                    // Probably offline; try again sooner than tomorrow.
+                    self.next_update_check = Some(Instant::now() + Duration::from_secs(60 * 60));
+                } else {
+                    self.update_status = e;
+                }
                 self.update_rx = None;
             }
             Err(TryRecvError::Empty) => {}
@@ -739,11 +772,80 @@ impl Gui {
         }
     }
 
-    fn start_update_check(&mut self) {
+    /// Check once a day, announce a new release, and install it when the
+    /// notification is clicked.
+    fn auto_update(&mut self, ctx: &egui::Context) {
+        if self.update_auto && self.update_rx.is_none() {
+            self.update_auto = false;
+            if let Some(version) =
+                update_to_announce(self.update_release.as_ref(), &self.desktop_cfg.update_notified)
+            {
+                self.announce_update(ctx, version);
+            }
+        }
+        while let Ok(notice) = self.notice_rx.try_recv() {
+            match notice {
+                UpdateNotice::Shown(version) => {
+                    self.desktop_cfg.update_notified = version;
+                    if let Err(e) = crate::desktop::save_config(&self.desktop_cfg) {
+                        self.message = e;
+                    }
+                }
+                UpdateNotice::Failed(text) => self.push_toast_for(text, 10),
+                UpdateNotice::Clicked => {
+                    self.page = Page::Settings;
+                    self.settings_section = SettingsSection::About;
+                    self.update_clicked = true;
+                }
+            }
+        }
         if self.update_rx.is_some() {
             return;
         }
-        self.update_status = "Checking GitHub releases…".into();
+        if self.update_clicked {
+            self.update_clicked = false;
+            // Already installed from Settings: nothing left to do but restart.
+            if self.next_update_check.is_some() {
+                self.start_update_install();
+            }
+        } else if self.desktop_cfg.auto_update_check
+            && self.next_update_check.is_some_and(|at| Instant::now() >= at)
+        {
+            self.next_update_check = Some(Instant::now() + Duration::from_secs(24 * 60 * 60));
+            self.start_update_check(true);
+        }
+    }
+
+    fn announce_update(&self, ctx: &egui::Context, version: String) {
+        let ctx = ctx.clone();
+        let tx = self.notice_tx.clone();
+        std::thread::spawn(move || {
+            let title = format!("ColdSteel {version} is available");
+            let body = if update::install_path().is_ok() {
+                "Click to download and install it."
+            } else {
+                "Click to see how to update."
+            };
+            let click_tx = tx.clone();
+            let shown = crate::notify::show(&title, body, move || {
+                let _ = click_tx.send(UpdateNotice::Clicked);
+                crate::tray::show_main_window(&ctx);
+            });
+            let _ = tx.send(match shown {
+                Ok(()) => UpdateNotice::Shown(version),
+                Err(_) => UpdateNotice::Failed(format!("{title}. See Settings, About.")),
+            });
+        });
+    }
+
+    fn start_update_check(&mut self, auto: bool) {
+        self.update_auto = auto;
+        if self.update_rx.is_some() {
+            return;
+        }
+        if !auto {
+            self.update_status = "Checking GitHub releases…".into();
+        }
         let (tx, rx) = mpsc::channel();
         self.update_rx = Some(rx);
         std::thread::spawn(move || {
@@ -759,6 +861,7 @@ impl Gui {
         if self.update_rx.is_some() {
             return;
         }
+        self.update_auto = false;
         self.update_status = format!("Installing {}…", release.version);
         let (tx, rx) = mpsc::channel();
         self.update_rx = Some(rx);
@@ -1147,6 +1250,7 @@ impl eframe::App for Gui {
         self.poll_device_replies(ctx);
         self.update_meters();
         self.poll_update();
+        self.auto_update(ctx);
         self.poll_player(ctx);
         if self.replay_controls_enabled()
             && ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::F10))
@@ -5885,7 +5989,7 @@ impl Gui {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if button(ui, "Check for updates", BtnKind::Secondary).clicked() {
-                    self.start_update_check();
+                    self.start_update_check(false);
                 }
                 let install_clicked = ui
                     .add_enabled_ui(can_install, |ui| {
@@ -5897,6 +6001,18 @@ impl Gui {
                     self.start_update_install();
                 }
             });
+            ui.add_space(8.0);
+            if ui
+                .checkbox(
+                    &mut self.desktop_cfg.auto_update_check,
+                    "Check daily and notify me about new versions",
+                )
+                .changed()
+            {
+                if let Err(e) = crate::desktop::save_config(&self.desktop_cfg) {
+                    self.message = e;
+                }
+            }
             if !update_status.is_empty() {
                 ui.add_space(10.0);
                 egui::Frame::new()
@@ -8524,6 +8640,25 @@ fn shelf_weight(freq: f32, center: f32, low: bool) -> f32 {
 mod tests {
     use super::*;
     use crate::config::MixerState;
+
+    #[test]
+    fn each_new_release_is_announced_once() {
+        let mut release = ReleaseInfo {
+            version: "0.4.0".into(),
+            notes: String::new(),
+            asset_name: String::new(),
+            asset_url: String::new(),
+            checksum_url: String::new(),
+            sha256: None,
+            newer: true,
+        };
+        assert_eq!(update_to_announce(None, ""), None);
+        assert_eq!(update_to_announce(Some(&release), "").as_deref(), Some("0.4.0"));
+        assert_eq!(update_to_announce(Some(&release), "0.3.3").as_deref(), Some("0.4.0"));
+        assert_eq!(update_to_announce(Some(&release), "0.4.0"), None);
+        release.newer = false;
+        assert_eq!(update_to_announce(Some(&release), ""), None);
+    }
 
     #[test]
     fn hardware_eq_flat_detection() {

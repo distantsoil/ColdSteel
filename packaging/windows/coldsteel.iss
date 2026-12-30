@@ -86,5 +86,8 @@ begin
     { Autostart entry written by src/desktop.rs. }
     RegDeleteValue(HKEY_CURRENT_USER,
       'Software\Microsoft\Windows\CurrentVersion\Run', 'ColdSteel');
+    { Notification sender name written by src/notify.rs. }
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER,
+      'Software\Classes\AppUserModelId\ColdSteel');
   end;
 end;
