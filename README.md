@@ -308,8 +308,12 @@ need the Nova Pro Wireless base station.
 engineering and have not all been rechecked on real hardware. ColdSteel limits
 values to a set range before sending them.
 
-**Does it use the network?** Only to contact GitHub when you use the update
-controls or commands. It will not install a release without a valid signature.
+**Does it use the network?** Only to contact GitHub for updates: once a day while
+the app is running, and when you use the update controls or commands. A
+notification tells you about a new version, and clicking it installs the update.
+To stop the daily check, clear **Check daily and notify me about new versions**
+in **Settings > About**. ColdSteel will not install a release without a valid
+signature.
 
 **The base station is connected but not found.** On Linux, reload the udev rules
 and reconnect it:

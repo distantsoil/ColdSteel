@@ -326,7 +326,8 @@ fn stage_dir(parent: &Path) -> Result<tempfile::TempDir, String> {
         .map_err(|e| format!("cannot stage update in {}: {e}", parent.display()))
 }
 
-fn install_path() -> Result<PathBuf, String> {
+/// Where an update would be installed, or why this copy cannot update itself.
+pub(crate) fn install_path() -> Result<PathBuf, String> {
     let current = env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     let home = home_dir().ok_or("home directory is not set")?;
     let target = install_target(&current);
@@ -490,6 +491,12 @@ fn curl() -> Result<Command, String> {
         .arg("10")
         .arg("--max-time")
         .arg("300");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // The GUI has no console, so curl would open a window of its own.
+        cmd.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+    }
     Ok(cmd)
 }
 

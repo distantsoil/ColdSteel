@@ -7,6 +7,7 @@ mod fsutil;
 pub mod gamesense;
 pub mod mixer;
 pub mod native;
+mod notify;
 pub mod oled;
 pub mod player;
 pub mod profiles;
