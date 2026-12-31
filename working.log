@@ -90,7 +90,7 @@ ColdSteel working log. Append only; newest entry last.
   app and CLI cannot work it out: auto stays put once coldsteel_game is the default.
 - Windows: keep the AppMixer when the output changes. Dropping it restores and
   unmutes every routed app for a moment.
-- With no real output PipeWire drops auto_null as soon as our sinks exist and makes
-  coldsteel_game the default by itself; set it explicitly or the next device wins.
+- auto_null is not an output: PipeWire drops it once our sinks exist and then makes
+  any of them the default. Ignore it, so the service retries until a real one exists.
 - Lesson: test unplugging with null sinks in a private session (dbus-run-session,
   own XDG_RUNTIME_DIR, WirePlumber hardware.audio disabled); live audio is safe.

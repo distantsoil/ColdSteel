@@ -616,11 +616,12 @@ pub fn is_coldsteel_sink(name: &str) -> bool {
     name.starts_with("coldsteel_")
 }
 
-/// Sinks the mixer may target (never our own loopback sinks).
+/// Sinks the mixer may target: never our own loopback sinks, nor the dummy
+/// PipeWire offers while there is no output and removes once our sinks exist.
 pub fn selectable_sinks() -> Result<Vec<String>, String> {
     Ok(list_sinks()?
         .into_iter()
-        .filter(|name| !is_coldsteel_sink(name))
+        .filter(|name| !is_coldsteel_sink(name) && name != "auto_null")
         .collect())
 }
 
@@ -1610,15 +1611,12 @@ impl MixerDaemon {
         self.upmixed_streams.clear();
         if let Some(sink) = default {
             let now = get_default_sink();
-            let current = now.as_ref() == Some(&sink);
-            // On first start, set it even when it already is the default: PipeWire may
-            // only have picked it for lack of another output, until one appears.
-            if if current { !replacing } else { now == expected } {
+            if now == expected && now.as_ref() != Some(&sink) {
                 if let Err(e) = set_default_sink(&sink) {
                     self.previous_sink = None;
                     self.log(format!("could not set default sink: {e}"));
                 }
-            } else if !current {
+            } else if now.as_ref() != Some(&sink) {
                 self.previous_sink = None;
             }
         }
