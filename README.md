@@ -213,7 +213,7 @@ coldsteel mix default game              # default output for new audio
 coldsteel mix volume media 60           # 0..100
 coldsteel mix balance -30               # -100 = all game, 100 = all chat
 coldsteel mix sinks
-coldsteel mix target auto               # or a sink name from `mix sinks`
+coldsteel mix target auto               # or a sink name from `mix sinks`; auto applies while it is unplugged
 coldsteel mix dial volume               # chatmix | volume
 coldsteel mix spatial game on
 coldsteel mix mic-noise on

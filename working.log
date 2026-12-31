@@ -77,3 +77,20 @@ ColdSteel working log. Append only; newest entry last.
 - build.yml builds it in an archlinux container and installs, runs and removes it.
 - `pacman -U <url>` rejects unsigned packages by default; a downloaded file is accepted.
 - pkgver in PKGBUILD must be bumped with Cargo.toml; release.yml checks it.
+
+2026-12-31  Popup loop when a fixed output is unplugged (Linux)
+- WirePlumber destroys a stream with node.dont-fallback whose target is missing,
+  so the mixer never saw its nodes, exited and was restarted by systemd forever.
+- mixer::effective_outputs treats missing saved outputs as unset; the saved
+  choice stays in mixer.json and applies again when the device returns.
+- node.linger keeps channels through a replug shorter than the 5 s setup scan.
+- With node.linger a missing target no longer fails by itself, so `mix run --target`
+  checks that its output exists.
+- The daemon writes its main output to `mixer-output` beside the device cache. The
+  app and CLI cannot work it out: auto stays put once coldsteel_game is the default.
+- Windows: keep the AppMixer when the output changes. Dropping it restores and
+  unmutes every routed app for a moment.
+- With no real output PipeWire drops auto_null as soon as our sinks exist and makes
+  coldsteel_game the default by itself; set it explicitly or the next device wins.
+- Lesson: test unplugging with null sinks in a private session (dbus-run-session,
+  own XDG_RUNTIME_DIR, WirePlumber hardware.audio disabled); live audio is safe.

@@ -832,9 +832,7 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             MixCommand::Sinks => {
                 let state = coldsteel::config::load_mixer_state(&mixer_state_path());
-                let selected = state
-                    .target
-                    .or(mixer::detect_output_sink()?);
+                let (_, selected) = mixer::effective_outputs(&state)?;
                 let sinks = mixer::selectable_sinks()?;
                 if sinks.is_empty() {
                     return Err(mixer::NO_OUTPUTS.into());
@@ -861,11 +859,8 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             MixCommand::Config => {
                 let state = coldsteel::config::load_mixer_state(&mixer_state_path());
-                let target = match state.target.clone() {
-                    Some(target) => Some(target),
-                    None => mixer::detect_output_sink()?,
-                }
-                .ok_or("no output target found; pass a sink or set `mix target`")?;
+                let (state, target) = mixer::effective_outputs(&state)?;
+                let target = target.ok_or("no output target found; pass a sink or set `mix target`")?;
                 let mut spec = mixer::GraphSpec::from_state(&state, &target)?;
                 spec.sofa_path = mixer::find_hrtf_path();
                 spec.mic_source = mixer::detect_input_source().ok().flatten();
