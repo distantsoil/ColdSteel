@@ -5956,7 +5956,7 @@ impl Gui {
                     });
                     ui.label(
                         RichText::new(
-                            "MIT licensed. Free and open-source companion for SteelSeries Arctis headsets.",
+                            "AGPL-3.0 licensed. Free and open-source companion for SteelSeries Arctis headsets.",
                         )
                         .size(12.0)
                         .color(TEXT_MUTED),

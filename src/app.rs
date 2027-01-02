@@ -420,9 +420,7 @@ impl App {
 
     /// The output the mixer plays into.
     pub fn output_sink(&self) -> Option<String> {
-        load_mixer_state(&self.state_path)
-            .target
-            .or_else(|| mixer::detect_output_sink().ok().flatten())
+        mixer::effective_outputs(&load_mixer_state(&self.state_path)).ok()?.1
     }
 
     pub fn set_sink_volume(&self, sink: &str, percent: u8) -> Result<(), AppError> {

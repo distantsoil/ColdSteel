@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/built_with-Rust-b7410e?logo=rust" alt="Built with Rust"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
   <a href="#platform-status"><img src="https://img.shields.io/badge/platform-Linux_first-333?logo=linux&logoColor=white" alt="Linux first"></a>
   <a href="https://github.com/distantsoil/ColdSteel"><img src="https://img.shields.io/badge/source-GitHub-181717?logo=github" alt="ColdSteel on GitHub"></a>
 </p>
@@ -213,7 +213,7 @@ coldsteel mix default game              # default output for new audio
 coldsteel mix volume media 60           # 0..100
 coldsteel mix balance -30               # -100 = all game, 100 = all chat
 coldsteel mix sinks
-coldsteel mix target auto               # or a sink name from `mix sinks`
+coldsteel mix target auto               # or a sink name from `mix sinks`; auto applies while it is unplugged
 coldsteel mix dial volume               # chatmix | volume
 coldsteel mix spatial game on
 coldsteel mix mic-noise on
@@ -352,7 +352,9 @@ no code was copied from GPL-3 sources.
 
 ## License
 
-[MIT](LICENSE), Mark Crowle-Groves, 2026.
+Copyright (C) 2026 Mark Crowle-Groves. Licensed under the
+[GNU Affero General Public License, version 3 only](LICENSE). Versions up to
+0.3.3 were released under the MIT license.
 
 SteelSeries, Arctis and GameSense are names used by SteelSeries. They appear
 here only to describe compatibility.
