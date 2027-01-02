@@ -9,7 +9,7 @@ pkgrel=1
 pkgdesc="Linux control and PipeWire mixer for SteelSeries Arctis headsets"
 arch=('x86_64' 'aarch64')
 url="https://github.com/distantsoil/ColdSteel"
-license=('MIT')
+license=('AGPL-3.0-only')
 depends=('gcc-libs' 'fontconfig' 'libpulse' 'pipewire' 'pipewire-pulse' 'wireplumber'
          'libmysofa' 'libxkbcommon' 'libxkbcommon-x11' 'vulkan-icd-loader' 'wayland'
          'libx11' 'libxcursor' 'libxi' 'libxrandr' 'curl')
